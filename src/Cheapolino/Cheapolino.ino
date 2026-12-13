@@ -14,7 +14,8 @@
     * 100ms pause after every command, the JQ8400 mixes up fast commands.
     * All JQ8400 lines are high impedance while the module is switched off.
     * Button files are 1-40 (V1.0 could play the non-existing file 0).
-    * True random seed from watchdog jitter instead of an EEPROM counter.
+    * Random generator mixes in the exact duration of each button press
+      (Timer 0 at 8MHz) and continues over restarts via EEPROM.
     * File counting fixed (high byte * 256).
 
     1: RST | PB5  Free
@@ -91,7 +92,6 @@
 
 // Watchdog modes
 #define WDT_OFF          0xFF
-#define WDT_16MS         0                                       // 16ms, for entropy
 #define WDT_SHORT        ((1 << WDP1) | (1 << WDP0))            // 128ms
 #define WDT_LONG         ((1 << WDP3) | (1 << WDP0))            // 8s
 
@@ -111,8 +111,6 @@ uint16_t keep_ticks  = 0;                        // Ticks until the JQ8400 is sw
 uint16_t talk_ticks  = 0;                        // Ticks until next time event
 uint16_t tired_ticks = 0;                        // Ticks until deep sleep
 uint32_t rng         = 1;                        // Random number state
-volatile uint8_t jitter = 0;                     // Timer 1 value at watchdog interrupt
-bool     rng_fresh   = false;                    // Randomness collected after startup
 
 //-------------------------------------------------------------------------------------------------
 // Helpers
@@ -136,23 +134,6 @@ static void set_watchdog(uint8_t mode) {         // Watchdog in interrupt mode, 
   WDTCR = (1 << WDCE) | (1 << WDE);
   WDTCR = value;
   sei();
-}
-
-static void harvest(uint16_t ms) {               // Wait and collect true randomness:
-  PRR &= ~(1 << PRTIM1);                         // Timer 1 runs with the 8MHz RC oscillator,
-  TCCR1 = (1 << CS10);                           // the watchdog with its own 128kHz oscillator.
-  for (uint16_t n = ms / 16; n > 0; n--) {       // Both drift independently, so the timer
-    wdt_flag = false;                            // value at each watchdog tick is jitter.
-    set_watchdog(WDT_16MS);
-    while (!wdt_flag);
-    rng ^= jitter;                               // Mix it in
-    rnd();
-  }
-  if (rng == 0) rng = 1;                         // Xorshift must never be 0
-  set_watchdog(WDT_OFF);                         // Clean restart of the watchdog later
-  TCCR1 = 0;
-  PRR |= (1 << PRTIM1);
-  wdt_flag = false;
 }
 
 static void sleep_now(uint8_t mode) {            // Power down until watchdog or button
@@ -269,8 +250,7 @@ static void jq_on(void) {
   #endif
   PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
   module_on = true;
-  if (rng_fresh) _delay_ms(800);                 // JQ8400 needs time to boot ...
-  else { harvest(800); rng_fresh = true; }       // ... collect randomness meanwhile at startup
+  _delay_ms(800);                                // JQ8400 needs time to boot
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
   jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
 }
@@ -370,8 +350,8 @@ static void new_talk_time(void) {
 static void button(void) {
   _delay_ms(20);                                 // Debounce
   if (!BUTTON_PRESSED) return;
-  rng ^= talk_ticks ^ (tired_ticks << 5);        // Some more randomness
-  rnd();
+  TCCR0A = 0;                                    // Timer 0 runs at 8MHz while the button
+  TCCR0B = (1 << CS00);                          // is held: humans are perfectly random
 
   if (music_box) {                               // Music box: next file
     play(box_file, false);
@@ -383,12 +363,16 @@ static void button(void) {
       _delay_ms(10);
       held += 10;
     }
+    rng ^= ((uint32_t)TCNT0 << 16) ^ held;       // Mix in the exact pressing time
+    if (rng == 0) rng = 1;                       // Xorshift must never be 0
+    rnd();
     if (held >= LONG_PRESS) {                    // Long press: go to sleep
       play(FILE_SLEEP, false);
       while (BUTTON_PRESSED);
       _delay_ms(500);
       jq_off();
       asleep = true;
+      eeprom_update_dword((uint32_t*)0, rng);    // Save random state for the next start
     }
     else {                                       // Tickled: laugh
       play(pick(BUTTON_FIRST, BUTTON_LAST), false);
@@ -396,6 +380,7 @@ static void button(void) {
       tired_ticks = TICKS(TIRED * 60UL);
     }
   }
+  TCCR0B = 0;                                    // Timer 0 off
   while (BUTTON_PRESSED) _delay_ms(10);          // Wait for release
   _delay_ms(20);
   button_flag = false;
@@ -428,7 +413,7 @@ int main(void) {
 
   // Start
   battery();                                     // First battery check without load
-  jq_on();                                       // Also collects randomness while booting
+  jq_on();
   eeprom_write_dword((uint32_t*)0, rng);         // One write per battery change
   #ifdef MUSIC_BOX
     files = jq_count();
@@ -460,7 +445,10 @@ int main(void) {
           jq_off();                              // No keep alive after talking, saves 60% power
           new_talk_time();
         }
-        if (--tired_ticks == 0) asleep = true;   // Nobody tickled for a long time
+        if (--tired_ticks == 0) {                // Nobody tickled for a long time
+          asleep = true;
+          eeprom_update_dword((uint32_t*)0, rng); // Save random state for the next start
+        }
       }
     }
 
@@ -470,5 +458,5 @@ int main(void) {
   }
 }
 
-ISR(WDT_vect) { jitter = TCNT1; wdt_flag = true; } // Watchdog tick
+ISR(WDT_vect) { wdt_flag = true; }               // Watchdog tick
 ISR(PCINT0_vect) { button_flag = true; }         // Button
