@@ -51,7 +51,7 @@
 #define STARTUP_BEEP                             // Say "beep" when turned on
 #define BATTERY_WARNING                          // Beep before talking when battery is low
 #define MUSIC_BOX                                // Count files, music box mode if not 164
-#define SOFT_START                               // Switch the MOSFET on slowly
+#define SOFT_START                               // Switch the MOSFET on slowly - use with C1 (220-470µF)
 
 //-------------------------------------------------------------------------------------------------
 // Internal configuration
