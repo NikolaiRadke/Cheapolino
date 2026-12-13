@@ -8,7 +8,7 @@
     Changes to V1.0:
     * Button wakes the ATtiny by pin change interrupt at any time, no polling.
     * Watchdog wakes only every 8 seconds instead of every 128ms.
-    * JQ8400 is only powered while talking (plus a short keep alive time).
+    * JQ8400 is only powered while talking (plus a short keep alive time after tickling).
     * No reset/stop command at power up, equalizer "normal" instead of "rock".
     * Optional soft start of the MOSFET against crackling.
     * 100ms pause after every command, the JQ8400 mixes up fast commands.
@@ -44,7 +44,7 @@
 #define TALK_MIN         5                       // Talk at random after 5 ...
 #define TALK_MAX         15                      // ... to 15 minutes, 10 minutes on average
 #define TIRED            120                     // Minutes without tickling until deep sleep
-#define KEEP_ON          20                      // Seconds the JQ8400 stays on after talking
+#define KEEP_ON          20                      // Seconds the JQ8400 stays on after tickling
 #define LONG_PRESS       3000                    // ms to hold the button for "let me sleep"
 
 // Optional - comment out with // to disable
@@ -415,7 +415,10 @@ int main(void) {
     music_box = (files > 0) && (files != FILES_TOTAL);
   #endif
   #ifdef STARTUP_BEEP
-    if (!music_box) play(FILE_BEEP, false);
+    if (!music_box) {
+      play(FILE_BEEP, false);
+      jq_off();
+    }
   #endif
   tired_ticks = TICKS(TIRED * 60UL);
   new_talk_time();
@@ -434,6 +437,7 @@ int main(void) {
       if (!asleep && !music_box && !empty) {
         if (--talk_ticks == 0) {                 // Time event: insult someone
           play(pick(TALK_FIRST, TALK_LAST), true);
+          jq_off();                              // No keep alive after talking, saves 60% power
           new_talk_time();
         }
         if (--tired_ticks == 0) asleep = true;   // Nobody tickled for a long time
