@@ -10,7 +10,8 @@
     * Watchdog wakes only every 8 seconds instead of every 128ms.
     * JQ8400 is only powered while talking (plus a short keep alive time).
     * No reset/stop command at power up, equalizer "normal" instead of "rock".
-    * Optional soft start of the MOSFET and volume fade in against crackling.
+    * Optional soft start of the MOSFET against crackling.
+    * 100ms pause after every command, the JQ8400 mixes up fast commands.
     * All JQ8400 lines are high impedance while the module is switched off.
     * Button files are 1-40 (V1.0 could play the non-existing file 0).
     * File counting fixed (high byte * 256).
@@ -51,7 +52,6 @@
 #define BATTERY_WARNING                          // Beep before talking when battery is low
 #define MUSIC_BOX                                // Count files, music box mode if not 164
 #define SOFT_START                               // Switch the MOSFET on slowly
-#define FADE_IN                                  // Raise the volume after the start of a file
 
 //-------------------------------------------------------------------------------------------------
 // Internal configuration
@@ -66,6 +66,7 @@
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
 #define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet
+#define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
 #define BUSY_LEVEL       500                     // ADC value of busy line while playing
 
 #define TICK_S           8                       // Watchdog tick in seconds
@@ -101,7 +102,6 @@ bool     module_on   = false;                    // JQ8400 powered
 bool     asleep      = false;                    // Deep sleep, only the button wakes up
 bool     empty       = false;                    // Battery empty, stay quiet
 bool     music_box   = false;                    // Music box mode
-uint8_t  volume_now  = 0xFF;                     // Last volume sent to the JQ8400
 uint8_t  last_file   = 0;                        // Avoid repeating the same file
 uint8_t  box_file    = 1;                        // Next file in music box mode
 uint16_t files       = FILES_TOTAL;              // Files on the JQ8400
@@ -215,7 +215,7 @@ static int16_t rx_byte(void) {                   // Receive one byte, -1 after 1
 }
 #endif
 
-static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send command with checksum
+static void jq_send(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send command with checksum
   uint8_t sum = 0xAA + cmd + len;
   tx_byte(0xAA);
   tx_byte(cmd);
@@ -225,10 +225,9 @@ static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send c
   tx_byte(sum);
 }
 
-static void jq_volume(uint8_t v) {
-  jq_cmd(CMD_VOLUME, 1, v, 0);
-  volume_now = v;
-  _delay_ms(10);
+static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send and wait
+  jq_send(cmd, len, d1, d2);
+  _delay_ms(CMD_GAP);                            // Give the JQ8400 time to digest
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -250,8 +249,7 @@ static void jq_on(void) {
   module_on = true;
   _delay_ms(800);                                // JQ8400 needs time to boot
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
-  _delay_ms(50);
-  volume_now = 0xFF;                             // Volume unknown after power up
+  jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
 }
 
 static void jq_off(void) {
@@ -266,13 +264,14 @@ static void jq_off(void) {
 static uint16_t jq_count(void) {                 // Ask the JQ8400 for the number of files
   uint8_t answer[6];
   DIDR0 &= ~(1 << AIN1D);                        // Digital input on RX
-  jq_cmd(CMD_COUNT, 0, 0, 0);                    // Answer: AA 0C 02 HH LL SUM
+  jq_send(CMD_COUNT, 0, 0, 0);                   // Answer: AA 0C 02 HH LL SUM
   for (uint8_t i = 0; i < 6; i++) {
     int16_t b = rx_byte();
     if (b < 0) { DIDR0 |= (1 << AIN1D); return 0; }
     answer[i] = b;
   }
   DIDR0 |= (1 << AIN1D);                         // RX digital input off again
+  _delay_ms(CMD_GAP);
   if ((answer[0] != 0xAA) || (answer[1] != CMD_COUNT)) return 0;
   return ((uint16_t)answer[3] << 8) | answer[4];
 }
@@ -291,7 +290,6 @@ static bool battery_ok(bool warn) {              // Check battery while the JQ84
       return false;
     }
     if (warn && (vcc < VCC_WARN)) {              // Low, beep first
-      jq_volume(VOLUME);
       jq_cmd(CMD_PLAY, 2, 0, FILE_BEEP);
       _delay_ms(500);
       while (busy()) { wdt_flag = button_flag = false; sleep_now(WDT_SHORT); }
@@ -306,18 +304,7 @@ static void play(uint8_t file, bool warn) {      // Play file and wait until it 
   if (empty) return;
   jq_on();
   if (!battery_ok(warn)) return;
-  #ifdef FADE_IN
-    jq_volume(0);                                // Start silent ...
-    jq_cmd(CMD_PLAY, 2, 0, file);
-    _delay_ms(30);
-    for (uint8_t v = 1; v <= VOLUME; v++) {      // ... and get loud within ~250ms
-      jq_volume(v);
-      _delay_ms(5);
-    }
-  #else
-    if (volume_now != VOLUME) jq_volume(VOLUME);
-    jq_cmd(CMD_PLAY, 2, 0, file);
-  #endif
+  jq_cmd(CMD_PLAY, 2, 0, file);
   _delay_ms(300);                                // Busy line needs some time
   uint16_t timeout = 4700;                       // 10 minutes in 128ms steps
   while (busy() && --timeout) {                  // Sleep while playing
