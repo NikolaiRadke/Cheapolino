@@ -67,8 +67,6 @@
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
 #define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
 #define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
-#define BOOT_DELAY       600                     // ms the JQ8400 needs after power up
-#define BOOT_MS          (BOOT_DELAY + 2 * CMD_GAP + 40) // Time from power up to playing
 #define BUSY_LEVEL       500                     // ADC value of busy line while playing
 
 #define TICK_S           8                       // Watchdog tick in seconds
@@ -249,7 +247,7 @@ static void jq_on(void) {
   #endif
   PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
   module_on = true;
-  _delay_ms(BOOT_DELAY);                         // JQ8400 needs time to boot
+  _delay_ms(800);                                // JQ8400 needs time to boot
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
   jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
 }
@@ -319,22 +317,18 @@ static void wait_busy(void) {                    // Sleep while the JQ8400 is pl
   wdt_flag = false;
 }
 
-static bool start(uint8_t file, bool warn) {     // Start playing file, don't wait
-  if (empty) return false;
+static void play(uint8_t file, bool warn) {      // Play file and wait until it is finished
+  if (empty) return;
   uint8_t batt = battery();
-  if (batt == BATT_EMPTY) return false;          // Skip this one, maybe just a bad reading
+  if (batt == BATT_EMPTY) return;                // Skip this one, maybe just a bad reading
   jq_on();
   if (warn && (batt == BATT_LOW)) {              // Battery low: beep first
     jq_cmd(CMD_PLAY, 2, 0, FILE_BEEP);
     wait_busy();
   }
-  jq_send(CMD_PLAY, 2, 0, file);
+  jq_cmd(CMD_PLAY, 2, 0, file);
+  wait_busy();
   keep_ticks = TICKS(KEEP_ON) + 1;               // Stay on for a while, no crackling when tickled again
-  return true;
-}
-
-static void play(uint8_t file, bool warn) {      // Play file and wait until it is finished
-  if (start(file, warn)) wait_busy();
 }
 
 static uint8_t pick(uint8_t first, uint8_t last) { // Random file, never the same twice
@@ -362,24 +356,23 @@ static void button(void) {
     box_file = (box_file >= files) ? 1 : box_file + 1;
   }
   else {
-    uint16_t held = module_on ? 0 : BOOT_MS;     // Time the button was held while booting
-    if (!start(pick(BUTTON_FIRST, BUTTON_LAST), false)) return; // Laugh as fast as possible
-    asleep = false;
-    tired_ticks = TICKS(TIRED * 60UL);
-    while (BUTTON_PRESSED && (held < LONG_PRESS)) { // Still held? Measure while laughing
+    uint16_t held = 0;                           // Measure how long the button is held
+    while (BUTTON_PRESSED && (held < LONG_PRESS)) {
       _delay_ms(10);
       held += 10;
     }
     if (held >= LONG_PRESS) {                    // Long press: go to sleep
-      _delay_ms(CMD_GAP);
-      jq_cmd(CMD_PLAY, 2, 0, FILE_SLEEP);        // Interrupts the laughing
-      wait_busy();
+      play(FILE_SLEEP, false);
       while (BUTTON_PRESSED);
       _delay_ms(500);
       jq_off();
       asleep = true;
     }
-    else wait_busy();                            // Released: let him finish laughing
+    else {                                       // Tickled: laugh
+      play(pick(BUTTON_FIRST, BUTTON_LAST), false);
+      asleep = false;
+      tired_ticks = TICKS(TIRED * 60UL);
+    }
   }
   while (BUTTON_PRESSED) _delay_ms(10);          // Wait for release
   _delay_ms(20);
