@@ -65,7 +65,7 @@
 
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
-#define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet
+#define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
 #define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
 #define BUSY_LEVEL       500                     // ADC value of busy line while playing
 
@@ -280,40 +280,54 @@ static uint16_t jq_count(void) {                 // Ask the JQ8400 for the numbe
 //-------------------------------------------------------------------------------------------------
 // Playing
 
-static bool battery_ok(bool warn) {              // Check battery while the JQ8400 is on
+#define BATT_OK          0
+#define BATT_LOW         1
+#define BATT_EMPTY       2
+
+static uint8_t battery(void) {                   // Check battery while the JQ8400 is OFF
   #ifdef BATTERY_WARNING
-    uint16_t vcc = read_vcc();
+    static uint8_t state = BATT_OK;
+    static uint8_t strikes = 0;
+    if (module_on) return state;                 // Under load the voltage drops, keep last result
+    uint16_t vcc = 0;
+    for (uint8_t i = 0; i < 4; i++) vcc += read_vcc(); // Average of 4 readings
+    vcc /= 4;
     rng ^= vcc;                                  // ADC noise for the random generator
-    if (vcc < VCC_EMPTY) {                       // Too low for the JQ8400
-      empty = true;
-      jq_off();
-      return false;
+    if (vcc < VCC_EMPTY) {                       // Too low for the JQ8400 ...
+      if (++strikes >= 3) empty = true;          // ... three times in a row: stay quiet
+      return BATT_EMPTY;
     }
-    if (warn && (vcc < VCC_WARN)) {              // Low, beep first
-      jq_cmd(CMD_PLAY, 2, 0, FILE_BEEP);
-      _delay_ms(500);
-      while (busy()) { wdt_flag = button_flag = false; sleep_now(WDT_SHORT); }
-    }
+    strikes = 0;
+    state = (vcc < VCC_WARN) ? BATT_LOW : BATT_OK;
+    return state;
   #else
-    (void)warn;
+    return BATT_OK;
   #endif
-  return true;
 }
 
-static void play(uint8_t file, bool warn) {      // Play file and wait until it is finished
-  if (empty) return;
-  jq_on();
-  if (!battery_ok(warn)) return;
-  jq_cmd(CMD_PLAY, 2, 0, file);
+static void wait_busy(void) {                    // Sleep while the JQ8400 is playing
   _delay_ms(300);                                // Busy line needs some time
   uint16_t timeout = 4700;                       // 10 minutes in 128ms steps
-  while (busy() && --timeout) {                  // Sleep while playing
+  while (busy() && --timeout) {
     wdt_flag = false;
     button_flag = false;                         // Ignore tickling while talking
     sleep_now(WDT_SHORT);
   }
   _delay_ms(100);
   wdt_flag = false;
+}
+
+static void play(uint8_t file, bool warn) {      // Play file and wait until it is finished
+  if (empty) return;
+  uint8_t batt = battery();
+  if (batt == BATT_EMPTY) return;                // Skip this one, maybe just a bad reading
+  jq_on();
+  if (warn && (batt == BATT_LOW)) {              // Battery low: beep first
+    jq_cmd(CMD_PLAY, 2, 0, FILE_BEEP);
+    wait_busy();
+  }
+  jq_cmd(CMD_PLAY, 2, 0, file);
+  wait_busy();
   keep_ticks = TICKS(KEEP_ON) + 1;               // Stay on for a while, no crackling when tickled again
 }
 
@@ -394,12 +408,12 @@ int main(void) {
   sei();
 
   // Start
+  battery();                                     // First battery check without load
   jq_on();
   #ifdef MUSIC_BOX
     files = jq_count();
     music_box = (files > 0) && (files != FILES_TOTAL);
   #endif
-  battery_ok(false);
   #ifdef STARTUP_BEEP
     if (!music_box) play(FILE_BEEP, false);
   #endif
