@@ -45,7 +45,7 @@
 #define EQUALIZER        0                       // 0 normal | 1 pop | 2 rock | 3 jazz | 4 classic
 #define TALK_MIN         5                       // Talk at random after 5 ...
 #define TALK_MAX         15                      // ... to 15 minutes, 10 minutes on average
-#define TIRED            120                     // Minutes without tickling until deep sleep
+#define TIRED            120                     // Minutes without tickling until "let me sleep" and deep sleep
 #define KEEP_ON          20                      // Seconds the JQ8400 stays on after tickling
 #define LONG_PRESS       3000                    // ms to hold the button for "let me sleep"
 
@@ -446,6 +446,8 @@ int main(void) {
           new_talk_time();
         }
         if (--tired_ticks == 0) {                // Nobody tickled for a long time
+          play(FILE_SLEEP, false);               // "Let me sleep"
+          jq_off();
           asleep = true;
           eeprom_update_dword((uint32_t*)0, rng); // Save random state for the next start
         }
