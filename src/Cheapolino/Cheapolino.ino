@@ -14,6 +14,7 @@
     * 100ms pause after every command, the JQ8400 mixes up fast commands.
     * All JQ8400 lines are high impedance while the module is switched off.
     * Button files are 1-40 (V1.0 could play the non-existing file 0).
+    * True random seed from watchdog jitter instead of an EEPROM counter.
     * File counting fixed (high byte * 256).
 
     1: RST | PB5  Free
@@ -89,7 +90,8 @@
 #define CMD_EQ           0x1A
 
 // Watchdog modes
-#define WDT_OFF          0
+#define WDT_OFF          0xFF
+#define WDT_16MS         0                                       // 16ms, for entropy
 #define WDT_SHORT        ((1 << WDP1) | (1 << WDP0))            // 128ms
 #define WDT_LONG         ((1 << WDP3) | (1 << WDP0))            // 8s
 
@@ -108,16 +110,18 @@ uint16_t files       = FILES_TOTAL;              // Files on the JQ8400
 uint16_t keep_ticks  = 0;                        // Ticks until the JQ8400 is switched off
 uint16_t talk_ticks  = 0;                        // Ticks until next time event
 uint16_t tired_ticks = 0;                        // Ticks until deep sleep
-uint16_t rng         = 1;                        // Random number state
+uint32_t rng         = 1;                        // Random number state
+volatile uint8_t jitter = 0;                     // Timer 1 value at watchdog interrupt
+bool     rng_fresh   = false;                    // Randomness collected after startup
 
 //-------------------------------------------------------------------------------------------------
 // Helpers
 
-static uint16_t rnd(void) {                      // Xorshift random number generator
-  rng ^= rng << 7;
-  rng ^= rng >> 9;
-  rng ^= rng << 8;
-  return rng;
+static uint16_t rnd(void) {                      // Xorshift32 random number generator
+  rng ^= rng << 13;
+  rng ^= rng >> 17;
+  rng ^= rng << 5;
+  return rng >> 16;
 }
 
 static uint16_t rnd_range(uint16_t lo, uint16_t hi) { // Random number lo ... hi
@@ -125,12 +129,30 @@ static uint16_t rnd_range(uint16_t lo, uint16_t hi) { // Random number lo ... hi
 }
 
 static void set_watchdog(uint8_t mode) {         // Watchdog in interrupt mode, no reset
-  cli();
+  uint8_t value = (mode == WDT_OFF) ? 0 : ((1 << WDIE) | mode); // Calculate before the timed
+  cli();                                         // sequence, it allows only 4 cycles!
   wdt_reset();
   MCUSR &= ~(1 << WDRF);
   WDTCR = (1 << WDCE) | (1 << WDE);
-  WDTCR = (mode == WDT_OFF) ? 0 : ((1 << WDIE) | mode);
+  WDTCR = value;
   sei();
+}
+
+static void harvest(uint16_t ms) {               // Wait and collect true randomness:
+  PRR &= ~(1 << PRTIM1);                         // Timer 1 runs with the 8MHz RC oscillator,
+  TCCR1 = (1 << CS10);                           // the watchdog with its own 128kHz oscillator.
+  for (uint16_t n = ms / 16; n > 0; n--) {       // Both drift independently, so the timer
+    wdt_flag = false;                            // value at each watchdog tick is jitter.
+    set_watchdog(WDT_16MS);
+    while (!wdt_flag);
+    rng ^= jitter;                               // Mix it in
+    rnd();
+  }
+  if (rng == 0) rng = 1;                         // Xorshift must never be 0
+  set_watchdog(WDT_OFF);                         // Clean restart of the watchdog later
+  TCCR1 = 0;
+  PRR |= (1 << PRTIM1);
+  wdt_flag = false;
 }
 
 static void sleep_now(uint8_t mode) {            // Power down until watchdog or button
@@ -247,7 +269,8 @@ static void jq_on(void) {
   #endif
   PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
   module_on = true;
-  _delay_ms(800);                                // JQ8400 needs time to boot
+  if (rng_fresh) _delay_ms(800);                 // JQ8400 needs time to boot ...
+  else { harvest(800); rng_fresh = true; }       // ... collect randomness meanwhile at startup
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
   jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
 }
@@ -292,7 +315,6 @@ static uint8_t battery(void) {                   // Check battery while the JQ84
     uint16_t vcc = 0;
     for (uint8_t i = 0; i < 4; i++) vcc += read_vcc(); // Average of 4 readings
     vcc /= 4;
-    rng ^= vcc;                                  // ADC noise for the random generator
     if (vcc < VCC_EMPTY) {                       // Too low for the JQ8400 ...
       if (++strikes >= 3) empty = true;          // ... three times in a row: stay quiet
       return BATT_EMPTY;
@@ -399,17 +421,15 @@ int main(void) {
   GIMSK |= (1 << PCIE);
   PCMSK  = (1 << PCINT2);
 
-  // Random seed from EEPROM counter, one write per battery change
-  uint16_t boots = eeprom_read_word((uint16_t*)0) + 1;
-  eeprom_write_word((uint16_t*)0, boots);
-  rng = boots * 40503u + 12345u;
-  rng ^= read_adc(0x0C) << 4;                    // A little ADC noise
-  if (rng == 0) rng = 1;
+  // Random generator continues where it stopped last time
+  rng = eeprom_read_dword((uint32_t*)0);
+  if ((rng == 0) || (rng == 0xFFFFFFFF)) rng = 0x2545F491; // Empty EEPROM
   sei();
 
   // Start
   battery();                                     // First battery check without load
-  jq_on();
+  jq_on();                                       // Also collects randomness while booting
+  eeprom_write_dword((uint32_t*)0, rng);         // One write per battery change
   #ifdef MUSIC_BOX
     files = jq_count();
     music_box = (files > 0) && (files != FILES_TOTAL);
@@ -450,5 +470,5 @@ int main(void) {
   }
 }
 
-ISR(WDT_vect) { wdt_flag = true; }               // Watchdog tick
+ISR(WDT_vect) { jitter = TCNT1; wdt_flag = true; } // Watchdog tick
 ISR(PCINT0_vect) { button_flag = true; }         // Button
