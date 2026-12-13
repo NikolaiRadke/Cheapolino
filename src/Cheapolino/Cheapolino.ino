@@ -39,7 +39,7 @@
 
 //-------------------------------------------------------------------------------------------------
 // User configuration
-#define VOLUME           16                      // Volume 0-30
+#define VOLUME           25                      // Volume 0-30
 #define EQUALIZER        0                       // 0 normal | 1 pop | 2 rock | 3 jazz | 4 classic
 #define TALK_MIN         5                       // Talk at random after 5 ...
 #define TALK_MAX         15                      // ... to 15 minutes, 10 minutes on average
