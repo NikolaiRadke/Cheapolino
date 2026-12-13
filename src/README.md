@@ -2,7 +2,7 @@
 
 Right now, there is only one file. No libraries are needed.
 
-**V2.0** uses no Arduino core functions (own software serial, sleep and interrupt
+**V1.0** uses no Arduino core functions (own software serial, sleep and interrupt
 handling). It compiles with ATTinyCore (ATtiny45/85, 8 MHz internal, B.O.D. disabled)
 or with plain avr-gcc:
 

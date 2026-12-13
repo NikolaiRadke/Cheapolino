@@ -1,11 +1,11 @@
-/*  Cheapolino V2.0 13.12.2026 - Nikolai Radke
+/*  Cheapolino V1.0 13.12.2026 - Nikolai Radke
     Sketch for budget Nokolino with JQ8400 module
     For ATtiny45/85 - set to 8 MHz | B.O.D disabled | No bootloader.
     Remember to flash the "bootloader" (fuses) first!
     Works with ATTinyCore, but uses no core functions at all: own software serial,
     own sleep and interrupt handling. Can also be built with plain avr-gcc.
 
-    Changes to V1.0:
+    Changes to the prototype firmware (09.07.2024):
     * Button wakes the ATtiny by pin change interrupt at any time, no polling.
     * Watchdog wakes only every 8 seconds instead of every 128ms.
     * JQ8400 is only powered while talking (plus a short keep alive time after tickling).
@@ -13,7 +13,7 @@
     * Optional soft start of the MOSFET against crackling.
     * 100ms pause after every command, the JQ8400 mixes up fast commands.
     * All JQ8400 lines are high impedance while the module is switched off.
-    * Button files are 1-40 (V1.0 could play the non-existing file 0).
+    * Button files are 1-40 (the prototype could play the non-existing file 0).
     * Random generator mixes in the exact duration of each button press
       (Timer 0 at 8MHz) and continues over restarts via EEPROM.
     * File counting fixed (high byte * 256).
@@ -350,8 +350,9 @@ static void new_talk_time(void) {
 static void button(void) {
   _delay_ms(20);                                 // Debounce
   if (!BUTTON_PRESSED) return;
-  TCCR0A = 0;                                    // Timer 0 runs at 8MHz while the button
-  TCCR0B = (1 << CS00);                          // is held: humans are perfectly random
+  PRR &= ~(1 << PRTIM0);                         // Timer 0 runs at 8MHz while the button
+  TCCR0A = 0;                                    // is held: humans are perfectly random
+  TCCR0B = (1 << CS00);
 
   if (music_box) {                               // Music box: next file
     play(box_file, false);
@@ -366,6 +367,8 @@ static void button(void) {
     rng ^= ((uint32_t)TCNT0 << 16) ^ held;       // Mix in the exact pressing time
     if (rng == 0) rng = 1;                       // Xorshift must never be 0
     rnd();
+    TCCR0B = 0;                                  // Timer 0 off, before anything can return
+    PRR |= (1 << PRTIM0);
     if (held >= LONG_PRESS) {                    // Long press: go to sleep
       play(FILE_SLEEP, false);
       while (BUTTON_PRESSED);
@@ -380,7 +383,8 @@ static void button(void) {
       tired_ticks = TICKS(TIRED * 60UL);
     }
   }
-  TCCR0B = 0;                                    // Timer 0 off
+  TCCR0B = 0;                                    // Timer 0 off (music box path)
+  PRR |= (1 << PRTIM0);
   while (BUTTON_PRESSED) _delay_ms(10);          // Wait for release
   _delay_ms(20);
   button_flag = false;
@@ -395,7 +399,7 @@ int main(void) {
 
   // Power saving
   ACSR  = (1 << ACD);                            // Analog comparator off
-  PRR   = (1 << PRTIM1) | (1 << PRUSI) | (1 << PRADC); // Timer 1, USI and ADC off
+  PRR   = (1 << PRTIM0) | (1 << PRTIM1) | (1 << PRUSI) | (1 << PRADC); // Timers, USI, ADC off
   DIDR0 = (1 << AIN0D) | (1 << AIN1D) | (1 << ADC2D);  // No digital input on TX, RX, busy
 
   // Ports
