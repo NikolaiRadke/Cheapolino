@@ -1,4 +1,4 @@
-# Cheapolino  
+![Cheapolino](http://www.nikolairadke.de/cheapolino/cheapplino_back.png)
   
 The easy-to-build budget version of Nokolino with advanced power saving by using MOSFET switch. Cheapolino aims to cost less then **10€** per kit.  
 
