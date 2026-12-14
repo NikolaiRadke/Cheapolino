@@ -21,6 +21,7 @@
     * Tickling makes him angry: the next insults come sooner.
     * Volume 0 before switching off the JQ8400.
     * Too much tickling in a row: "Leave me alone!" (file 165).
+    * After switching on, the JQ8400 is asked until it answers, the boot time varies.
     * PLAY is sent again if the JQ8400 doesn't start playing within 1s.
 
     1: RST | PB5  Free
@@ -78,6 +79,7 @@
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
 #define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
+#define BOOT_POLLS       25                      // Ask the JQ8400 up to 25 times (~5s) if it is ready
 #define PLAY_TRIES       3                       // Send PLAY again if the JQ8400 didn't start
 #define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
 #define BUSY_LEVEL       500                     // ADC value of busy line while playing
@@ -210,7 +212,6 @@ static void tx_byte(uint8_t b) {
   SREG = sreg;
 }
 
-#ifdef MUSIC_BOX
 static int16_t rx_byte(void) {                   // Receive one byte, -1 after 100ms timeout
   uint16_t timeout = 10000;
   while (PINB & (1 << PIN_RX)) {                 // Wait for start bit
@@ -229,7 +230,6 @@ static int16_t rx_byte(void) {                   // Receive one byte, -1 after 1
   SREG = sreg;
   return b;
 }
-#endif
 
 static void jq_send(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send command with checksum
   uint8_t sum = 0xAA + cmd + len;
@@ -244,6 +244,21 @@ static void jq_send(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send 
 static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send and wait
   jq_send(cmd, len, d1, d2);
   _delay_ms(CMD_GAP);                            // Give the JQ8400 time to digest
+}
+
+static uint16_t jq_count(void) {                 // Ask the JQ8400 for the number of files, 0 = no answer
+  uint8_t answer[6];
+  DIDR0 &= ~(1 << AIN1D);                        // Digital input on RX
+  jq_send(CMD_COUNT, 0, 0, 0);                   // Answer: AA 0C 02 HH LL SUM
+  for (uint8_t i = 0; i < 6; i++) {
+    int16_t b = rx_byte();
+    if (b < 0) { DIDR0 |= (1 << AIN1D); return 0; }
+    answer[i] = b;
+  }
+  DIDR0 |= (1 << AIN1D);                         // RX digital input off again
+  _delay_ms(CMD_GAP);
+  if ((answer[0] != 0xAA) || (answer[1] != CMD_COUNT)) return 0;
+  return ((uint16_t)answer[3] << 8) | answer[4];
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -263,7 +278,12 @@ static void jq_on(void) {
   #endif
   PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
   module_on = true;
-  _delay_ms(800);                                // JQ8400 needs time to boot
+  _delay_ms(800);                                // JQ8400 needs time to boot ...
+  for (uint8_t i = 0; i < BOOT_POLLS; i++) {     // ... sometimes much longer: wait until it answers
+    uint16_t n = jq_count();
+    if (n > 0) { files = n; break; }
+    _delay_ms(CMD_GAP);
+  }
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
   jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
 }
@@ -277,22 +297,6 @@ static void jq_off(void) {
   module_on = false;
 }
 
-#ifdef MUSIC_BOX
-static uint16_t jq_count(void) {                 // Ask the JQ8400 for the number of files
-  uint8_t answer[6];
-  DIDR0 &= ~(1 << AIN1D);                        // Digital input on RX
-  jq_send(CMD_COUNT, 0, 0, 0);                   // Answer: AA 0C 02 HH LL SUM
-  for (uint8_t i = 0; i < 6; i++) {
-    int16_t b = rx_byte();
-    if (b < 0) { DIDR0 |= (1 << AIN1D); return 0; }
-    answer[i] = b;
-  }
-  DIDR0 |= (1 << AIN1D);                         // RX digital input off again
-  _delay_ms(CMD_GAP);
-  if ((answer[0] != 0xAA) || (answer[1] != CMD_COUNT)) return 0;
-  return ((uint16_t)answer[3] << 8) | answer[4];
-}
-#endif
 
 //-------------------------------------------------------------------------------------------------
 // Playing
@@ -475,7 +479,7 @@ int main(void) {
   jq_on();
   eeprom_write_dword((uint32_t*)0, rng);         // One write per battery change
   #ifdef MUSIC_BOX
-    files = jq_count();
+    // files: answered by the JQ8400 in jq_on()
     music_box = (files > 0) && (files != FILES_TOTAL);
   #endif
   #ifdef STARTUP_BEEP
