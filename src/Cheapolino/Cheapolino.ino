@@ -465,10 +465,7 @@ int main(void) {
     music_box = (files > 0) && (files != FILES_TOTAL);
   #endif
   #ifdef STARTUP_BEEP
-    if (!music_box) {
-      play(FILE_BEEP, false);
-      jq_off();
-    }
+    if (!music_box) play(FILE_BEEP, false);      // Stays on for KEEP_ON, first tickle comes soon
   #endif
   tired_ticks = TICKS(TIRED * 60UL);
   new_talk_time();
