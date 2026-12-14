@@ -21,6 +21,7 @@
     * Tickling makes him angry: the next insults come sooner.
     * Volume 0 before switching off the JQ8400.
     * Too much tickling in a row: "Leave me alone!" (file 165).
+    * PLAY is sent again if the JQ8400 doesn't start playing within 1s.
 
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
@@ -77,6 +78,7 @@
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
 #define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
+#define PLAY_TRIES       3                       // Send PLAY again if the JQ8400 didn't start
 #define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
 #define BUSY_LEVEL       500                     // ADC value of busy line while playing
 
@@ -319,8 +321,24 @@ static uint8_t battery(void) {                   // Check battery while the JQ84
   #endif
 }
 
+static void jq_play(uint16_t file) {             // Start a file, try again if it doesn't start
+  for (uint8_t tries = 0; tries < PLAY_TRIES; tries++) {
+    if (tries > 0) {                             // Not ready before, settings may be lost too
+      jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
+      jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
+    }
+    jq_send(CMD_PLAY, 2, file >> 8, file & 0xFF);
+    for (uint8_t t = 0; t < 100; t++) {          // Wait up to 1s for the busy line
+      if (busy()) {
+        _delay_ms(CMD_GAP);                      // Usual pause after a command
+        return;
+      }
+      _delay_ms(8);                              // + 2ms per reading = 10ms
+    }                                            // Not started: JQ8400 was not ready yet
+  }
+}
+
 static void wait_busy(void) {                    // Sleep while the JQ8400 is playing
-  _delay_ms(300);                                // Busy line needs some time
   uint16_t timeout = 4700;                       // 10 minutes in 128ms steps
   while (busy() && --timeout) {
     wdt_flag = false;
@@ -337,10 +355,10 @@ static void play(uint16_t file, bool warn) {     // Play file and wait until it 
   if (batt == BATT_EMPTY) return;                // Skip this one, maybe just a bad reading
   jq_on();
   if (warn && (batt == BATT_LOW)) {              // Battery low: beep first
-    jq_cmd(CMD_PLAY, 2, 0, FILE_BEEP);
+    jq_play(FILE_BEEP);
     wait_busy();
   }
-  jq_cmd(CMD_PLAY, 2, file >> 8, file & 0xFF);
+  jq_play(file);
   wait_busy();
   keep_ticks = TICKS(KEEP_ON) + 1;               // Stay on for a while, no crackling when tickled again
 }
