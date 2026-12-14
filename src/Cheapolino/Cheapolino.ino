@@ -16,7 +16,8 @@
     * Button files are 1-40 (the prototype could play the non-existing file 0).
     * Random generator mixes in the exact duration of each button press
       (Timer 0 at 8MHz) and continues over restarts via EEPROM.
-    * File counting fixed (high byte * 256).
+    * File counting fixed (high byte * 256), music box with more than 255 files.
+    * A stuck button can't drain the battery.
 
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
@@ -105,7 +106,7 @@ bool     asleep      = false;                    // Deep sleep, only the button 
 bool     empty       = false;                    // Battery empty, stay quiet
 bool     music_box   = false;                    // Music box mode
 uint8_t  last_file   = 0;                        // Avoid repeating the same file
-uint8_t  box_file    = 1;                        // Next file in music box mode
+uint16_t box_file    = 1;                        // Next file in music box mode
 uint16_t files       = FILES_TOTAL;              // Files on the JQ8400
 uint16_t keep_ticks  = 0;                        // Ticks until the JQ8400 is switched off
 uint16_t talk_ticks  = 0;                        // Ticks until next time event
@@ -319,7 +320,7 @@ static void wait_busy(void) {                    // Sleep while the JQ8400 is pl
   wdt_flag = false;
 }
 
-static void play(uint8_t file, bool warn) {      // Play file and wait until it is finished
+static void play(uint16_t file, bool warn) {     // Play file and wait until it is finished
   if (empty) return;
   uint8_t batt = battery();
   if (batt == BATT_EMPTY) return;                // Skip this one, maybe just a bad reading
@@ -328,7 +329,7 @@ static void play(uint8_t file, bool warn) {      // Play file and wait until it 
     jq_cmd(CMD_PLAY, 2, 0, FILE_BEEP);
     wait_busy();
   }
-  jq_cmd(CMD_PLAY, 2, 0, file);
+  jq_cmd(CMD_PLAY, 2, file >> 8, file & 0xFF);
   wait_busy();
   keep_ticks = TICKS(KEEP_ON) + 1;               // Stay on for a while, no crackling when tickled again
 }
@@ -346,6 +347,18 @@ static void new_talk_time(void) {
 
 //-------------------------------------------------------------------------------------------------
 // Button
+
+static void wait_release(void) {                 // Sleep until the button is released
+  uint16_t n = 0;                                // A stuck button (monster squeezed in a bag)
+  while (BUTTON_PRESSED) {                       // must not drain the battery
+    wdt_flag = false;
+    sleep_now(WDT_SHORT);                        // Release wakes up at once by interrupt
+    if (++n == (KEEP_ON * 1000UL) / 128) jq_off(); // Held too long: JQ8400 off
+  }
+  _delay_ms(20);                                 // Debounce
+  wdt_flag = false;
+  button_flag = false;
+}
 
 static void button(void) {
   _delay_ms(20);                                 // Debounce
@@ -371,8 +384,6 @@ static void button(void) {
     PRR |= (1 << PRTIM0);
     if (held >= LONG_PRESS) {                    // Long press: go to sleep
       play(FILE_SLEEP, false);
-      while (BUTTON_PRESSED);
-      _delay_ms(500);
       jq_off();
       asleep = true;
       eeprom_update_dword((uint32_t*)0, rng);    // Save random state for the next start
@@ -385,9 +396,7 @@ static void button(void) {
   }
   TCCR0B = 0;                                    // Timer 0 off (music box path)
   PRR |= (1 << PRTIM0);
-  while (BUTTON_PRESSED) _delay_ms(10);          // Wait for release
-  _delay_ms(20);
-  button_flag = false;
+  wait_release();
 }
 
 //-------------------------------------------------------------------------------------------------
