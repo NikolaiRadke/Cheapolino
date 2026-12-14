@@ -20,6 +20,7 @@
     * A stuck button can't drain the battery.
     * Tickling makes him angry: the next insults come sooner.
     * Volume 0 before switching off the JQ8400.
+    * Too much tickling in a row: "Leave me alone!" (file 165).
 
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
@@ -54,11 +55,12 @@
 #define TIRED            120                     // Minutes without tickling until "let me sleep" and deep sleep
 #define KEEP_ON          20                      // Seconds the JQ8400 stays on after tickling
 #define LONG_PRESS       3000                    // ms to hold the button for "let me sleep"
+#define TICKLED_MAX      5                       // The 5th tickle in a row: "Leave me alone!" (0 = never)
 
 // Optional - comment out with // to disable
 #define STARTUP_BEEP                             // Say "beep" when turned on
 #define BATTERY_WARNING                          // Beep before talking when battery is low
-#define MUSIC_BOX                                // Count files, music box mode if not 164
+#define MUSIC_BOX                                // Count files, music box mode if not 165
 #define SOFT_START                               // Switch the MOSFET on slowly - use with C1 (220-470µF)
 
 //-------------------------------------------------------------------------------------------------
@@ -69,7 +71,8 @@
 #define TALK_LAST        162
 #define FILE_SLEEP       163                     // "Let me sleep"
 #define FILE_BEEP        164                     // "Beep"
-#define FILES_TOTAL      164
+#define FILE_ANNOYED     165                     // "Leave me alone!"
+#define FILES_TOTAL      165
 
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
@@ -116,6 +119,7 @@ uint16_t files       = FILES_TOTAL;              // Files on the JQ8400
 uint16_t keep_ticks  = 0;                        // Ticks until the JQ8400 is switched off
 uint16_t talk_ticks  = 0;                        // Ticks until next time event
 uint16_t tired_ticks = 0;                        // Ticks until deep sleep
+uint8_t  tickled     = 0;                        // Tickles in a row, while the JQ8400 stays on
 uint8_t  angry       = 0;                        // Insults left in angry mood after tickling
 uint32_t rng         = 1;                        // Random number state
 
@@ -363,6 +367,7 @@ static void wait_release(void) {                 // Sleep until the button is re
   uint16_t n = 0;                                // A stuck button (monster squeezed in a bag)
   while (BUTTON_PRESSED) {                       // must not drain the battery
     wdt_flag = false;
+    button_flag = false;                         // Else sleep_now() returns at once
     sleep_now(WDT_SHORT);                        // Release wakes up at once by interrupt
     if (++n == (KEEP_ON * 1000UL) / 128) jq_off(); // Held too long: JQ8400 off
   }
@@ -400,6 +405,14 @@ static void button(void) {
       eeprom_update_dword((uint32_t*)0, rng);    // Save random state for the next start
     }
     else {                                       // Tickled: laugh
+      tickled = module_on ? tickled + 1 : 1;     // In a row = before the keep alive time ran out
+      #if TICKLED_MAX > 0
+        if (tickled >= TICKLED_MAX) {            // Too much: "Leave me alone!"
+          play(FILE_ANNOYED, false);
+          tickled = 0;
+        }
+        else
+      #endif
       play(pick(BUTTON_FIRST, BUTTON_LAST), false);
       asleep = false;
       tired_ticks = TICKS(TIRED * 60UL);
