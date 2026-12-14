@@ -13,4 +13,4 @@ The easy-to-build budget version of Nokolino with advanced power saving by using
 
 ## Todo
 
-* Final PCB design
+* Repository polish and release! Hooray!
