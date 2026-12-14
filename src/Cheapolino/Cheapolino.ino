@@ -18,6 +18,8 @@
       (Timer 0 at 8MHz) and continues over restarts via EEPROM.
     * File counting fixed (high byte * 256), music box with more than 255 files.
     * A stuck button can't drain the battery.
+    * Tickling makes him angry: the next insults come sooner.
+    * Volume 0 before switching off the JQ8400.
 
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
@@ -46,6 +48,9 @@
 #define EQUALIZER        0                       // 0 normal | 1 pop | 2 rock | 3 jazz | 4 classic
 #define TALK_MIN         5                       // Talk at random after 5 ...
 #define TALK_MAX         15                      // ... to 15 minutes, 10 minutes on average
+#define ANGRY_TALKS      3                       // After tickling, the next 3 insults come ...
+#define ANGRY_MIN        1                       // ... faster: after 1 ...
+#define ANGRY_MAX        3                       // ... to 3 minutes
 #define TIRED            120                     // Minutes without tickling until "let me sleep" and deep sleep
 #define KEEP_ON          20                      // Seconds the JQ8400 stays on after tickling
 #define LONG_PRESS       3000                    // ms to hold the button for "let me sleep"
@@ -111,6 +116,7 @@ uint16_t files       = FILES_TOTAL;              // Files on the JQ8400
 uint16_t keep_ticks  = 0;                        // Ticks until the JQ8400 is switched off
 uint16_t talk_ticks  = 0;                        // Ticks until next time event
 uint16_t tired_ticks = 0;                        // Ticks until deep sleep
+uint8_t  angry       = 0;                        // Insults left in angry mood after tickling
 uint32_t rng         = 1;                        // Random number state
 
 //-------------------------------------------------------------------------------------------------
@@ -258,6 +264,7 @@ static void jq_on(void) {
 
 static void jq_off(void) {
   if (!module_on) return;
+  jq_cmd(CMD_VOLUME, 1, 0, 0);                   // Mute first, softer switching off
   DDRB  &= ~(1 << PIN_TX);                       // TX high impedance, no current into the module
   PORTB &= ~(1 << PIN_TX);
   PORTB &= ~(1 << PIN_POWER);                    // MOSFET off
@@ -342,7 +349,11 @@ static uint8_t pick(uint8_t first, uint8_t last) { // Random file, never the sam
 }
 
 static void new_talk_time(void) {
-  talk_ticks = rnd_range(TICKS(TALK_MIN * 60), TICKS(TALK_MAX * 60));
+  if (angry > 0) {                               // Still angry about the tickling
+    angry--;
+    talk_ticks = rnd_range(TICKS(ANGRY_MIN * 60), TICKS(ANGRY_MAX * 60));
+  }
+  else talk_ticks = rnd_range(TICKS(TALK_MIN * 60), TICKS(TALK_MAX * 60));
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -392,6 +403,10 @@ static void button(void) {
       play(pick(BUTTON_FIRST, BUTTON_LAST), false);
       asleep = false;
       tired_ticks = TICKS(TIRED * 60UL);
+      #if ANGRY_TALKS > 0
+        angry = ANGRY_TALKS;                     // Tickled: now he is angry ...
+        new_talk_time();                         // ... and insults sooner
+      #endif
     }
   }
   TCCR0B = 0;                                    // Timer 0 off (music box path)
