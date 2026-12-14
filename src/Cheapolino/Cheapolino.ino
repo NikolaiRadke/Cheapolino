@@ -20,7 +20,6 @@
     * A stuck button can't drain the battery.
     * Tickling makes him angry: the next insults come sooner.
     * Volume 0 before switching off the JQ8400.
-    * The JQ8400 boots while the button is still held.
 
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
@@ -108,8 +107,6 @@ volatile bool    wdt_flag    = false;            // Set by watchdog interrupt
 volatile bool    button_flag = false;            // Set by button interrupt
 
 bool     module_on   = false;                    // JQ8400 powered
-bool     jq_ready    = false;                    // JQ8400 booted and set up
-uint8_t  boot_left   = 0;                        // 10ms steps the JQ8400 still needs to boot
 bool     asleep      = false;                    // Deep sleep, only the button wakes up
 bool     empty       = false;                    // Battery empty, stay quiet
 bool     music_box   = false;                    // Music box mode
@@ -246,7 +243,7 @@ static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send a
 //-------------------------------------------------------------------------------------------------
 // JQ8400 power
 
-static void jq_power(void) {                     // Switch on, but don't wait for booting
+static void jq_on(void) {
   if (module_on) return;
   PORTB |= (1 << PIN_TX);                        // TX idle high before the module gets power
   DDRB  |= (1 << PIN_TX);
@@ -260,20 +257,9 @@ static void jq_power(void) {                     // Switch on, but don't wait fo
   #endif
   PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
   module_on = true;
-  jq_ready  = false;
-  boot_left = 80;                                // JQ8400 needs 800ms to boot
-}
-
-static void jq_on(void) {                        // Switch on and wait until it is ready
-  jq_power();
-  if (jq_ready) return;
-  while (boot_left) {                            // Rest of the boot time
-    _delay_ms(10);
-    boot_left--;
-  }
+  _delay_ms(800);                                // JQ8400 needs time to boot
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
   jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
-  jq_ready = true;
 }
 
 static void jq_off(void) {
@@ -397,13 +383,10 @@ static void button(void) {
     box_file = (box_file >= files) ? 1 : box_file + 1;
   }
   else {
-    bool ok = !empty && (battery() != BATT_EMPTY);
-    if (ok) jq_power();                          // Boot the JQ8400 while the button is held
     uint16_t held = 0;                           // Measure how long the button is held
     while (BUTTON_PRESSED && (held < LONG_PRESS)) {
       _delay_ms(10);
       held += 10;
-      if (boot_left) boot_left--;                // Booting goes on meanwhile
     }
     rng ^= ((uint32_t)TCNT0 << 16) ^ held;       // Mix in the exact pressing time
     if (rng == 0) rng = 1;                       // Xorshift must never be 0
@@ -411,13 +394,13 @@ static void button(void) {
     TCCR0B = 0;                                  // Timer 0 off, before anything can return
     PRR |= (1 << PRTIM0);
     if (held >= LONG_PRESS) {                    // Long press: go to sleep
-      if (ok) play(FILE_SLEEP, false);
+      play(FILE_SLEEP, false);
       jq_off();
       asleep = true;
       eeprom_update_dword((uint32_t*)0, rng);    // Save random state for the next start
     }
     else {                                       // Tickled: laugh
-      if (ok) play(pick(BUTTON_FIRST, BUTTON_LAST), false);
+      play(pick(BUTTON_FIRST, BUTTON_LAST), false);
       asleep = false;
       tired_ticks = TICKS(TIRED * 60UL);
       #if ANGRY_TALKS > 0
