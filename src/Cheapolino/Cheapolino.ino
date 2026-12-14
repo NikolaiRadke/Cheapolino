@@ -79,10 +79,10 @@
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
 #define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
-#define BOOT_POLLS       25                      // Ask the JQ8400 up to 25 times (~5s) if it is ready
+#define BOOT_POLLS       40                      // Ask the JQ8400 up to 40 times (~8s) if it is ready
 #define PLAY_TRIES       3                       // Send PLAY again if the JQ8400 didn't start
 #define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
-#define BUSY_LEVEL       500                     // ADC value of busy line while playing
+#define BUSY_LEVEL       250                     // ADC threshold of the busy line (measured: ~500-590 while playing)
 
 #define TICK_S           8                       // Watchdog tick in seconds
 #define TICKS(s)         ((uint16_t)((s) / TICK_S))
