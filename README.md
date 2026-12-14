@@ -2,6 +2,7 @@
   
 The easy-to-build budget version of Nokolino with advanced power saving by using MOSFET switch. Cheapolino aims to cost less then **10€** per kit.  
 
+* **14.12.2026** PCB revised: ground plane, wider supply traces, RX resistor removed, C1 now 220µF. KiCad files added.  
 * **14.12.2026** Back to work and big progress: Cheapolino sounds nice and swears for weeks!  
 * **07.01.2026** Stalled work on Cheapolino for Schimpfolino und Arduino extensions works. Hopefully, Cheapolino will be ready this year.  
 * **09.08.2024** New boards with a RX - TX resistor for noise reduction. But still buggy.  
