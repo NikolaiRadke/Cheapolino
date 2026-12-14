@@ -1,286 +1,502 @@
-/*  Cheapolino V1.0 09.07.2024 - Nikolai Radke
+/*  Cheapolino V1.0 13.12.2026 - Nikolai Radke
     Sketch for budget Nokolino with JQ8400 module
-    For ATtiny45/85 - set to 8 Mhz | B.O.D disabled | No bootloader.
-    Remember to flash the "bootloader" first!
-    Only for Spence Konde's ATTinyCore - it provides hardware serial emulation.
-    * Software serial is not working with pin change interrupt.
-    * Direct port manipulation is not working with mosfet.
+    For ATtiny45/85 - set to 8 MHz | B.O.D disabled | No bootloader.
+    Remember to flash the "bootloader" (fuses) first!
+    Works with ATTinyCore, but uses no core functions at all: own software serial,
+    own sleep and interrupt handling. Can also be built with plain avr-gcc.
 
-    Flash usage: 3.540 (IDE 2.3.2 | ATTinyCore 1.5.2 | Linux X86_64 | ATtiny85)
-    Power:       21mA (idle) | 3.8mA (light sleep) | 2μA (deep sleep)
-
+    Changes to the prototype firmware (09.07.2024):
+    * Button wakes the ATtiny by pin change interrupt at any time, no polling.
+    * Watchdog wakes only every 8 seconds instead of every 128ms.
+    * JQ8400 is only powered while talking (plus a short keep alive time after tickling).
+    * No reset/stop command at power up, equalizer "normal" instead of "rock".
+    * Optional soft start of the MOSFET against crackling.
+    * 100ms pause after every command, the JQ8400 mixes up fast commands.
+    * All JQ8400 lines are high impedance while the module is switched off.
+    * Button files are 1-40 (the prototype could play the non-existing file 0).
+    * Random generator mixes in the exact duration of each button press
+      (Timer 0 at 8MHz) and continues over restarts via EEPROM.
+    * File counting fixed (high byte * 256), music box with more than 255 files.
+    * A stuck button can't drain the battery.
+    * Tickling makes him angry: the next insults come sooner.
+    * Volume 0 before switching off the JQ8400.
+    * Too much tickling in a row: "Leave me alone!" (file 165).
 
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
-    3: A2  | PB4  Busy   - 2 JQ8400 
+    3: A2  | PB4  Busy   - 2 JQ8400
     4: GND |      GND
-    5: D0  | PB0  RX     - 3 JQ8400 
-    6: D1  | PB1  TX     - 4 JQ8400
+    5: D0  | PB0  TX     - 3 JQ8400 RX
+    6: D1  | PB1  RX     - 4 JQ8400 TX
     7: D2  | PB2  Button - GND
     8: VCC        VCC
 */
 
-#include <avr/sleep.h>
+#ifndef F_CPU
+  #define F_CPU 8000000UL
+#endif
+
+#include <avr/io.h>
 #include <avr/interrupt.h>
+#include <avr/sleep.h>
+#include <avr/wdt.h>
+#include <avr/eeprom.h>
 #include <util/delay.h>
-#include <EEPROM.h>
 
 //-------------------------------------------------------------------------------------------------
-// User Configuation
-#define Time             10                      // Say something every statistical 10 minutes
-#define Volume           16                      // Volume 0-30 - <20 is recommended 
+// User configuration
+#define VOLUME           25                      // Volume 0-30
+#define EQUALIZER        0                       // 0 normal | 1 pop | 2 rock | 3 jazz | 4 classic
+#define TALK_MIN         5                       // Talk at random after 5 ...
+#define TALK_MAX         15                      // ... to 15 minutes, 10 minutes on average
+#define ANGRY_TALKS      3                       // After tickling, the next 3 insults come ...
+#define ANGRY_MIN        1                       // ... faster: after 1 ...
+#define ANGRY_MAX        3                       // ... to 3 minutes
+#define TIRED            120                     // Minutes without tickling until "let me sleep" and deep sleep
+#define KEEP_ON          20                      // Seconds the JQ8400 stays on after tickling
+#define LONG_PRESS       3000                    // ms to hold the button for "let me sleep"
+#define TICKLED_MAX      5                       // The 5th tickle in a row: "Leave me alone!" (0 = never)
 
-// Optional - comment out with // to disable o remove // to enable
-#define StartupBeep                              // Will say "beep" when turned on
-#define BatteryWarning                           // Gives a warning when battery is low
-#define CountFiles                               // Count files for music box mode
+// Optional - comment out with // to disable
+#define STARTUP_BEEP                             // Say "beep" when turned on
+#define BATTERY_WARNING                          // Beep before talking when battery is low
+#define MUSIC_BOX                                // Count files, music box mode if not 165
+#define SOFT_START                               // Switch the MOSFET on slowly - use with C1 (220-470µF)
 
 //-------------------------------------------------------------------------------------------------
 // Internal configuration
-#define Button_event     40                      // Last button event number (XX.mp3)
-#define Time_event       163                     // Last time event number -> Very last file is "beep"
+#define BUTTON_FIRST     1                       // Tickle files (laughing)
+#define BUTTON_LAST      40
+#define TALK_FIRST       41                      // Time event files (insulting)
+#define TALK_LAST        162
+#define FILE_SLEEP       163                     // "Let me sleep"
+#define FILE_BEEP        164                     // "Beep"
+#define FILE_ANNOYED     165                     // "Leave me alone!"
+#define FILES_TOTAL      165
 
-#define Offset           0.1                     // Battery measuring error
-#define minInput         500                     // Mininal value from busy line 
+#define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
+#define VCC_WARN         3400                    // Battery warning below this voltage in mV
+#define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
+#define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
+#define BUSY_LEVEL       500                     // ADC value of busy line while playing
 
-#define Cycles           443                     // Loop cycles per minute
-#define DeepSleep        120                     // Minutes to go to deep sleep - 2 hours default
-#define LightSleep       5                       // Minutes to go to light sleep - 5 minutes default
+#define TICK_S           8                       // Watchdog tick in seconds
+#define TICKS(s)         ((uint16_t)((s) / TICK_S))
 
-// Optional battery warning
-#define minCurrent       3.30 + Offset           // Low power warning current + measuring error
-#define battLow          3.10 + Offset           // Minimal voltage before JQ8400 fails
+// Pins
+#define PIN_TX           PB0
+#define PIN_RX           PB1
+#define PIN_BUTTON       PB2
+#define PIN_POWER        PB3
+#define PIN_BUSY         PB4
+#define BUSY_ADC         2                       // PB4 = ADC2
 
-// Hardware pins
-#define Busy             A2                      // Pin 3
-#define JQ8400           PB3                     // Pin 4
-#define Button           PB2                     // Pin 6
+#define BUTTON_PRESSED   (!(PINB & (1 << PIN_BUTTON)))
 
-#define Button_pressed   !(PINB & (1 << Button))
+// JQ8400 commands
+#define CMD_PLAY         0x07
+#define CMD_COUNT        0x0C
+#define CMD_VOLUME       0x13
+#define CMD_EQ           0x1A
 
-// Generate a precompiled random number from compiling time string
-#define  Ctime __TIME__                          // Get compile time
-#define  Firstseed uint16_t((uint8_t(Ctime[3])) + (uint8_t(Ctime[4])) + (uint8_t(Ctime[6])) + (uint8_t(Ctime[7])))
+// Watchdog modes
+#define WDT_OFF          0xFF
+#define WDT_SHORT        ((1 << WDP1) | (1 << WDP0))            // 128ms
+#define WDT_LONG         ((1 << WDP3) | (1 << WDP0))            // 8s
 
+//-------------------------------------------------------------------------------------------------
 // Variables
-uint16_t seed;                                   // Random seed and helping variable
-uint16_t files         = 164;                    // Files on module
-uint16_t address       = 1;                      // EEPROM address and later file number for music box mode
-uint16_t Dsleeptime    = 1;                      // Set deep sleep time to 1 minute for music box mode   
-uint16_t Lsleeptime    = 1;                      // And light sleep time too
-uint32_t counterSleep  = 0;                      // Cycles to sleep modes
-bool     low           = false;                  // Battery to low for JQ8400
-bool     musicbox      = true;                   // Music box mode
-bool     lightsleep    = false;                  // Light sleep mode ater 5 minutes
-bool     deepsleep     = false;                  // Deep sleep mode after defined minutes -> EXTERN
-bool     wakeup        = false;                  // Talk after deep sleep
-char     count_files;                            // Helping variable for conversion
-uint8_t  files_byte[6];                          // Result array for file counting
+volatile bool    wdt_flag    = false;            // Set by watchdog interrupt
+volatile bool    button_flag = false;            // Set by button interrupt
 
-#ifdef BatteryWarning                  
-  uint16_t current;                              // Mesured current
-  double   vref;                                 // Helping variable
-  uint16_t counterBattery = 10;                  // Check shortly after startup
+bool     module_on   = false;                    // JQ8400 powered
+bool     asleep      = false;                    // Deep sleep, only the button wakes up
+bool     empty       = false;                    // Battery empty, stay quiet
+bool     music_box   = false;                    // Music box mode
+uint8_t  last_file   = 0;                        // Avoid repeating the same file
+uint16_t box_file    = 1;                        // Next file in music box mode
+uint16_t files       = FILES_TOTAL;              // Files on the JQ8400
+uint16_t keep_ticks  = 0;                        // Ticks until the JQ8400 is switched off
+uint16_t talk_ticks  = 0;                        // Ticks until next time event
+uint16_t tired_ticks = 0;                        // Ticks until deep sleep
+uint8_t  tickled     = 0;                        // Tickles in a row, while the JQ8400 stays on
+uint8_t  angry       = 0;                        // Insults left in angry mood after tickling
+uint32_t rng         = 1;                        // Random number state
+
+//-------------------------------------------------------------------------------------------------
+// Helpers
+
+static uint16_t rnd(void) {                      // Xorshift32 random number generator
+  rng ^= rng << 13;
+  rng ^= rng >> 17;
+  rng ^= rng << 5;
+  return rng >> 16;
+}
+
+static uint16_t rnd_range(uint16_t lo, uint16_t hi) { // Random number lo ... hi
+  return lo + rnd() % (hi - lo + 1);
+}
+
+static void set_watchdog(uint8_t mode) {         // Watchdog in interrupt mode, no reset
+  uint8_t value = (mode == WDT_OFF) ? 0 : ((1 << WDIE) | mode); // Calculate before the timed
+  cli();                                         // sequence, it allows only 4 cycles!
+  wdt_reset();
+  MCUSR &= ~(1 << WDRF);
+  WDTCR = (1 << WDCE) | (1 << WDE);
+  WDTCR = value;
+  sei();
+}
+
+static void sleep_now(uint8_t mode) {            // Power down until watchdog or button
+  set_watchdog(mode);
+  set_sleep_mode(SLEEP_MODE_PWR_DOWN);
+  cli();
+  if (!button_flag && !wdt_flag) {               // Don't miss an interrupt
+    sleep_enable();
+    sei();
+    sleep_cpu();
+    sleep_disable();
+  }
+  sei();
+}
+
+static uint16_t read_adc(uint8_t admux) {        // Single ADC conversion
+  PRR &= ~(1 << PRADC);
+  ADMUX = admux;
+  ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1); // 125kHz ADC clock
+  _delay_ms(1);                                  // Let the reference settle
+  ADCSRA |= (1 << ADSC);                         // First conversion is thrown away
+  while (ADCSRA & (1 << ADSC));
+  ADCSRA |= (1 << ADSC);
+  while (ADCSRA & (1 << ADSC));
+  uint16_t result = ADC;
+  ADCSRA = 0;                                    // ADC off
+  PRR |= (1 << PRADC);
+  return result;
+}
+
+#ifdef BATTERY_WARNING
+static uint16_t read_vcc(void) {                 // VCC in mV, bandgap against VCC
+  uint16_t adc = read_adc(0x0C);
+  if (adc == 0) return 0;
+  return (uint32_t)BANDGAP * 1024 / adc;
+}
 #endif
 
-int main(void) {
+static bool busy(void) {                         // JQ8400 is playing
+  return read_adc(BUSY_ADC) > BUSY_LEVEL;
+}
 
-  init(); {
-    // Power saving
-    ACSR = (1 << ACD);                           // Disable analog comparator
-    set_watchdog();                              // Set sleep time to 128ms
-    
-    // Port Setup
-    DDRB &= ~(1 << Button);                      // PB2 button INPUT
-    PORTB |= (1 << Button);                      // PB2 INPUT_PULLUP 
-    DDRB  |= (1 << JQ8400);                      // PB3 JQ8400 MOSFET switch OUTPUT
-    
-    // Start JQ8400 and count files
-    JQ8400_init();                               // Start JQ8400
-    _delay_ms(500);
+//-------------------------------------------------------------------------------------------------
+// Software serial 9600 baud 8N1 - interrupts are disabled while sending a byte
 
-    #ifdef CountFiles                            // Count files for music box mode
-      Serial.write("\xAA\x0C");                  // Count files on module
-      Serial.write((uint8_t) 0x00);              // 0x00 must be send as byte
-      Serial.write(0xB6);
-      _delay_ms(100);                            // Wait for answer from JQ8400
-      for (seed = 0; seed < 6; seed ++)          // Read 6 HEX chars from module
-        files_byte[seed] = (uint8_t) Serial.read(); // and convert the chars into uint8_t
-        _delay_ms(1);
-      files = 16 * files_byte[3] + files_byte[4]; // Convert 2 bytes into uint16_t
-    #endif
+#define BIT_US 103                               // 104µs minus loop overhead
 
-    // Cheaplino mode | else Music box mode
-    if (files == Time_event + 1) {
-      Dsleeptime = DeepSleep;                    // Set deep sleep time to predefined value
-      Lsleeptime = LightSleep;                   // Set light sleep time too
-      musicbox = false;                          // Set Cheapolino mode
+static void tx_byte(uint8_t b) {
+  uint8_t sreg = SREG;
+  cli();
+  PORTB &= ~(1 << PIN_TX);                       // Start bit
+  _delay_us(BIT_US);
+  for (uint8_t i = 0; i < 8; i++) {              // Data bits, LSB first
+    if (b & 1) PORTB |= (1 << PIN_TX);
+    else PORTB &= ~(1 << PIN_TX);
+    b >>= 1;
+    _delay_us(BIT_US);
+  }
+  PORTB |= (1 << PIN_TX);                        // Stop bit
+  _delay_us(BIT_US);
+  SREG = sreg;
+}
 
-      // Randomize number generator
-      address = eeprom_read_word(0);             // Read EEPROM address
-      if ((address < 2) || (address > (EEPROM.length() - 3))) {
-        // Initialize EEPROM and size for first use or after end of cycle
-        address = 2;                             // Starting address
-        eeprom_write_word(0, address);           // Write starting address
-        eeprom_write_word(address, Firstseed);   // Write personal seed 
-      }
-      seed = eeprom_read_word(address);          // Read seed
-      if (seed > 999) {                          // After 1000 write-cyles move to another address
-        seed = 0;                                // to keep the EEPROM alive
-        address += 2;                            // 2 places, adress is a word
-        eeprom_write_word(0, address);           // Write address of seed
-      }
-      seed ++;                                   // New seed
-      eeprom_write_word(address, seed);          // Save new seed for next startup
-      randomSeed(seed);                          // Randomize number generator
+#ifdef MUSIC_BOX
+static int16_t rx_byte(void) {                   // Receive one byte, -1 after 100ms timeout
+  uint16_t timeout = 10000;
+  while (PINB & (1 << PIN_RX)) {                 // Wait for start bit
+    if (--timeout == 0) return -1;
+    _delay_us(10);
+  }
+  uint8_t sreg = SREG;
+  cli();
+  _delay_us(BIT_US + BIT_US / 2);                // Middle of first data bit
+  uint8_t b = 0;
+  for (uint8_t i = 0; i < 8; i++) {
+    b >>= 1;
+    if (PINB & (1 << PIN_RX)) b |= 0x80;
+    _delay_us(BIT_US);
+  }
+  SREG = sreg;
+  return b;
+}
+#endif
 
-      // Optional startup beep
-      #ifdef StartupBeep
-        JQ8400_play(Time_event + 1);             // Cheaplino says "beep"
+static void jq_send(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send command with checksum
+  uint8_t sum = 0xAA + cmd + len;
+  tx_byte(0xAA);
+  tx_byte(cmd);
+  tx_byte(len);
+  if (len > 0) { tx_byte(d1); sum += d1; }
+  if (len > 1) { tx_byte(d2); sum += d2; }
+  tx_byte(sum);
+}
+
+static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send and wait
+  jq_send(cmd, len, d1, d2);
+  _delay_ms(CMD_GAP);                            // Give the JQ8400 time to digest
+}
+
+//-------------------------------------------------------------------------------------------------
+// JQ8400 power
+
+static void jq_on(void) {
+  if (module_on) return;
+  PORTB |= (1 << PIN_TX);                        // TX idle high before the module gets power
+  DDRB  |= (1 << PIN_TX);
+  #ifdef SOFT_START                              // Charge the capacitor in growing pulses, 40ms
+    for (uint8_t i = 1; i <= 40; i++) {
+      PORTB |= (1 << PIN_POWER);
+      for (uint8_t j = 0; j < i; j++) _delay_us(25);
+      PORTB &= ~(1 << PIN_POWER);
+      for (uint8_t j = i; j < 40; j++) _delay_us(25);
+    }
+  #endif
+  PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
+  module_on = true;
+  _delay_ms(800);                                // JQ8400 needs time to boot
+  jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
+  jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
+}
+
+static void jq_off(void) {
+  if (!module_on) return;
+  jq_cmd(CMD_VOLUME, 1, 0, 0);                   // Mute first, softer switching off
+  DDRB  &= ~(1 << PIN_TX);                       // TX high impedance, no current into the module
+  PORTB &= ~(1 << PIN_TX);
+  PORTB &= ~(1 << PIN_POWER);                    // MOSFET off
+  module_on = false;
+}
+
+#ifdef MUSIC_BOX
+static uint16_t jq_count(void) {                 // Ask the JQ8400 for the number of files
+  uint8_t answer[6];
+  DIDR0 &= ~(1 << AIN1D);                        // Digital input on RX
+  jq_send(CMD_COUNT, 0, 0, 0);                   // Answer: AA 0C 02 HH LL SUM
+  for (uint8_t i = 0; i < 6; i++) {
+    int16_t b = rx_byte();
+    if (b < 0) { DIDR0 |= (1 << AIN1D); return 0; }
+    answer[i] = b;
+  }
+  DIDR0 |= (1 << AIN1D);                         // RX digital input off again
+  _delay_ms(CMD_GAP);
+  if ((answer[0] != 0xAA) || (answer[1] != CMD_COUNT)) return 0;
+  return ((uint16_t)answer[3] << 8) | answer[4];
+}
+#endif
+
+//-------------------------------------------------------------------------------------------------
+// Playing
+
+#define BATT_OK          0
+#define BATT_LOW         1
+#define BATT_EMPTY       2
+
+static uint8_t battery(void) {                   // Check battery while the JQ8400 is OFF
+  #ifdef BATTERY_WARNING
+    static uint8_t state = BATT_OK;
+    static uint8_t strikes = 0;
+    if (module_on) return state;                 // Under load the voltage drops, keep last result
+    uint16_t vcc = 0;
+    for (uint8_t i = 0; i < 4; i++) vcc += read_vcc(); // Average of 4 readings
+    vcc /= 4;
+    if (vcc < VCC_EMPTY) {                       // Too low for the JQ8400 ...
+      if (++strikes >= 3) empty = true;          // ... three times in a row: stay quiet
+      return BATT_EMPTY;
+    }
+    strikes = 0;
+    state = (vcc < VCC_WARN) ? BATT_LOW : BATT_OK;
+    return state;
+  #else
+    return BATT_OK;
+  #endif
+}
+
+static void wait_busy(void) {                    // Sleep while the JQ8400 is playing
+  _delay_ms(300);                                // Busy line needs some time
+  uint16_t timeout = 4700;                       // 10 minutes in 128ms steps
+  while (busy() && --timeout) {
+    wdt_flag = false;
+    button_flag = false;                         // Ignore tickling while talking
+    sleep_now(WDT_SHORT);
+  }
+  _delay_ms(100);
+  wdt_flag = false;
+}
+
+static void play(uint16_t file, bool warn) {     // Play file and wait until it is finished
+  if (empty) return;
+  uint8_t batt = battery();
+  if (batt == BATT_EMPTY) return;                // Skip this one, maybe just a bad reading
+  jq_on();
+  if (warn && (batt == BATT_LOW)) {              // Battery low: beep first
+    jq_cmd(CMD_PLAY, 2, 0, FILE_BEEP);
+    wait_busy();
+  }
+  jq_cmd(CMD_PLAY, 2, file >> 8, file & 0xFF);
+  wait_busy();
+  keep_ticks = TICKS(KEEP_ON) + 1;               // Stay on for a while, no crackling when tickled again
+}
+
+static uint8_t pick(uint8_t first, uint8_t last) { // Random file, never the same twice
+  uint8_t f;
+  do f = rnd_range(first, last); while (f == last_file);
+  last_file = f;
+  return f;
+}
+
+static void new_talk_time(void) {
+  if (angry > 0) {                               // Still angry about the tickling
+    angry--;
+    talk_ticks = rnd_range(TICKS(ANGRY_MIN * 60), TICKS(ANGRY_MAX * 60));
+  }
+  else talk_ticks = rnd_range(TICKS(TALK_MIN * 60), TICKS(TALK_MAX * 60));
+}
+
+//-------------------------------------------------------------------------------------------------
+// Button
+
+static void wait_release(void) {                 // Sleep until the button is released
+  uint16_t n = 0;                                // A stuck button (monster squeezed in a bag)
+  while (BUTTON_PRESSED) {                       // must not drain the battery
+    wdt_flag = false;
+    button_flag = false;                         // Else sleep_now() returns at once
+    sleep_now(WDT_SHORT);                        // Release wakes up at once by interrupt
+    if (++n == (KEEP_ON * 1000UL) / 128) jq_off(); // Held too long: JQ8400 off
+  }
+  _delay_ms(20);                                 // Debounce
+  wdt_flag = false;
+  button_flag = false;
+}
+
+static void button(void) {
+  _delay_ms(20);                                 // Debounce
+  if (!BUTTON_PRESSED) return;
+  PRR &= ~(1 << PRTIM0);                         // Timer 0 runs at 8MHz while the button
+  TCCR0A = 0;                                    // is held: humans are perfectly random
+  TCCR0B = (1 << CS00);
+
+  if (music_box) {                               // Music box: next file
+    play(box_file, false);
+    box_file = (box_file >= files) ? 1 : box_file + 1;
+  }
+  else {
+    uint16_t held = 0;                           // Measure how long the button is held
+    while (BUTTON_PRESSED && (held < LONG_PRESS)) {
+      _delay_ms(10);
+      held += 10;
+    }
+    rng ^= ((uint32_t)TCNT0 << 16) ^ held;       // Mix in the exact pressing time
+    if (rng == 0) rng = 1;                       // Xorshift must never be 0
+    rnd();
+    TCCR0B = 0;                                  // Timer 0 off, before anything can return
+    PRR |= (1 << PRTIM0);
+    if (held >= LONG_PRESS) {                    // Long press: go to sleep
+      play(FILE_SLEEP, false);
+      jq_off();
+      asleep = true;
+      eeprom_update_dword((uint32_t*)0, rng);    // Save random state for the next start
+    }
+    else {                                       // Tickled: laugh
+      tickled = module_on ? tickled + 1 : 1;     // In a row = before the keep alive time ran out
+      #if TICKLED_MAX > 0
+        if (tickled >= TICKLED_MAX) {            // Too much: "Leave me alone!"
+          play(FILE_ANNOYED, false);
+          tickled = 0;
+        }
+        else
+      #endif
+      play(pick(BUTTON_FIRST, BUTTON_LAST), false);
+      asleep = false;
+      tired_ticks = TICKS(TIRED * 60UL);
+      #if ANGRY_TALKS > 0
+        angry = ANGRY_TALKS;                     // Tickled: now he is angry ...
+        new_talk_time();                         // ... and insults sooner
       #endif
     }
   }
+  TCCR0B = 0;                                    // Timer 0 off (music box path)
+  PRR |= (1 << PRTIM0);
+  wait_release();
+}
+
+//-------------------------------------------------------------------------------------------------
+// Main
+
+int main(void) {
+  MCUSR = 0;
+  wdt_disable();
+
+  // Power saving
+  ACSR  = (1 << ACD);                            // Analog comparator off
+  PRR   = (1 << PRTIM0) | (1 << PRTIM1) | (1 << PRUSI) | (1 << PRADC); // Timers, USI, ADC off
+  DIDR0 = (1 << AIN0D) | (1 << AIN1D) | (1 << ADC2D);  // No digital input on TX, RX, busy
+
+  // Ports
+  DDRB  = (1 << PIN_POWER);                      // Only the MOSFET gate is an output, low
+  PORTB = (1 << PIN_BUTTON);                     // Button pull up
+
+  // Button interrupt, always active
+  GIMSK |= (1 << PCIE);
+  PCMSK  = (1 << PCINT2);
+
+  // Random generator continues where it stopped last time
+  rng = eeprom_read_dword((uint32_t*)0);
+  if ((rng == 0) || (rng == 0xFFFFFFFF)) rng = 0x2545F491; // Empty EEPROM
+  sei();
+
+  // Start
+  battery();                                     // First battery check without load
+  jq_on();
+  eeprom_write_dword((uint32_t*)0, rng);         // One write per battery change
+  #ifdef MUSIC_BOX
+    files = jq_count();
+    music_box = (files > 0) && (files != FILES_TOTAL);
+  #endif
+  #ifdef STARTUP_BEEP
+    if (!music_box) play(FILE_BEEP, false);      // Stays on for KEEP_ON, first tickle comes soon
+  #endif
+  tired_ticks = TICKS(TIRED * 60UL);
+  new_talk_time();
+  asleep = music_box;                            // Music box only wakes by button
 
   // Main loop
   while (1) {
-    // Check if button is pressed
-    if (!low) {                                  // Quiet if battery too low    
-      if ((Button_pressed) || (wakeup)) {        // Button pressed? And talk after deep sleep
-        
-        // Monster mode
-        if (!musicbox) {                        
-          counterSleep = 0;                      // Reset counter
-          wakeup = false;                        // Reset wakeup flag
-          seed = 2000;                           // Cycles needed to count - 2000 = 3 sec
-          while ((Button_pressed) && (seed > 0 )) { // Button still pressed?
-            seed --;                             // Count down
-            _delay_ms(1);                        // and wait 1ms
-          }
-          if (seed == 0) {                       // If full count, shut down
-            counterSleep = Dsleeptime * Cycles;  // Set timer to deep sleep
-            JQ8400_play(Time_event);             // Say "let me sleep"
-            while (Button_pressed);              // Wait until button is released
-            _delay_ms(1000);                     // Wait some extra time
-          }
-          else JQ8400_play(random(0, Button_event + 1)); // Play button event file
-          lightsleep = false;                    // Reset light sleep
-        }
-        
-        // Music box mode
-        else {
-          JQ8400_play(address);                  //  Play single music box files
-          (address == files) ? address = 1 : address ++; // Set to next file
-        }
-      }
-
-      // Check for time event
-      if ((!musicbox) && (random(0, Time * Cycles) == 1)) // Time event
-        JQ8400_play(random(Button_event + 1, Time_event)); // No "beep" and "let me sleep"
-    
-      // Check sleep state
-      if (counterSleep >= Lsleeptime * Cycles) { // Check timer for light sleep
-        Serial.end();                            // Close serial connection
-        digitalWrite(JQ8400, LOW);               // Shut down JQ8400
-        lightsleep=true;                         // Set light sleep
-        if ((counterSleep >= Dsleeptime * Cycles) || (low)) // Check battery and timer for deep sleep
-          deepsleep=true;                        // Set deep sleep
-      }      
+    if (button_flag || BUTTON_PRESSED) {         // Tickled
+      button_flag = false;
+      if (BUTTON_PRESSED && !empty) button();
     }
-    
-    // Optional: Check battery current
-    #ifdef BatteryWarning
-      if (counterBattery == 0) {                 // Battery check countdown zero reached?
-        low = false;                             // Reset warning flag
-        current = measure_vcc();                 // Read current
-        vref = 1024 * 1.1f / (double)current;    // Calculate current from reading
-        if (vref <= minCurrent) {                // Current below minimum
-          if (vref <= battLow) low = true;       // Power too low for J8400
-          else JQ8400_play(Time_event + 1);      // Cheaplino says "beep"
+
+    if (wdt_flag) {                              // Every 8 seconds
+      wdt_flag = false;
+      if (module_on && (keep_ticks == 0 || --keep_ticks == 0)) jq_off();
+      if (!asleep && !music_box && !empty) {
+        if (--talk_ticks == 0) {                 // Time event: insult someone
+          play(pick(TALK_FIRST, TALK_LAST), true);
+          jq_off();                              // No keep alive after talking, saves 60% power
+          new_talk_time();
         }
-        counterBattery = Cycles;                 // Every minute, 433x128ms+some runtime ms for 60s
+        if (--tired_ticks == 0) {                // Nobody tickled for a long time
+          play(FILE_SLEEP, false);               // "Let me sleep"
+          jq_off();
+          asleep = true;
+          eeprom_update_dword((uint32_t*)0, rng); // Save random state for the next start
+        }
       }
-      counterBattery --;
-    #endif
+    }
 
-    // Power saving ans sleep mode
-    attiny_sleep();                              // Save power or go to light/deep sleep 
+    if (empty || (music_box && !module_on)) asleep = true;
+    // Deep sleep without watchdog if nothing is to do, else wake every 8 seconds
+    sleep_now((asleep && !module_on) ? WDT_OFF : WDT_LONG);
   }
-}  
-
-// Functions
-void JQ8400_init() {
-  digitalWrite(JQ8400, HIGH);                    // Power up JQ8400 - direct port manipulation doesn't work!
-  _delay_ms(500);                                // JQ8400 needs a short time to settle
-  Serial.begin(9600);                            // Start serial connection to JQ8400
-  Serial.write("\xAA\x04");                      // Reset JQ8400
-  Serial.write((uint8_t) 0x00);                  // Needed to reset strange default settings,
-  Serial.write(0xAE);                            // maybe from outer space
-  _delay_ms(250);                                // Wait for JQ8400
-  Serial.write("\xAA\x1A\x01\x02\xC7");          // Set equalizer to rock mode for better voice sound
-  _delay_ms(100);                                // Time to settle, JQ8400 ALWAYS needs time
-  Serial.write("\xAA\x13\x01");                  // Set volume
-  _delay_ms(10);
-  Serial.write(Volume);                          // Volume 0-30
-  _delay_ms(10);
-  Serial.write((uint8_t) 190 + Volume);          // Calculate and write checksum
-  _delay_ms(300);                                // Wait some more extra time
 }
 
-void JQ8400_play(uint8_t f) {                    // Plays MP3 file
-  if (lightsleep) JQ8400_init();                 // Restart JQ8400 if down
-  Serial.write("\xAA\x07\x02");                  // Play file by number
-  Serial.write((uint8_t) 0x00);                  // Again, 0x00 must be send as byte
-  Serial.write(f);                               // File numer f
-  Serial.write((uint8_t) 179 + f);               // Calculate und write checksum
-  _delay_ms(500);                                // Wait for busy line to settle
-  while (analogRead(Busy) > minInput)            // Check busy
-    attiny_sleep();                              // and sleep to save power
-  _delay_ms(100);                                // Busy causes strange behavior without pause
-}
-
-void attiny_sleep() {                            // Sleep to save power
-  uint8_t adcsra = ADCSRA;                       // Save ADC control and status register A
-  if (deepsleep) {                               // Deep sleep mode
-    cli();                                       // Stop all interrupts
-    WDTCR = 0x00;                                // Disable watchdog interrupt
-    GIMSK |= (1 << PCIE);                        // Turns on pin change interrupts
-    PCMSK |= (1 << PCINT2);                      // Turn on interrupts on PB2 button
-    sei();                                       // Start interrupts
-  }
-  ADCSRA &= ~(1 << ADEN);                        // Switch ADC off
-  set_sleep_mode(SLEEP_MODE_PWR_DOWN);           // Deepest sleep mode
-  sleep_mode();                                  // Good night
-  
-  // Deed sleep time
-  _delay_ms(100);                                // Time needed? YES!
-  if (deepsleep) {                               // Things to do after deep sleep
-    deepsleep = false;                           // Reset deep sleep flag
-    wakeup = true;                               // Set wake up flag to talk
-    cli();                                       // Stop all interrupts
-    GIMSK &= ~ (1 << PCIE);                      // Disable button interrupt
-    set_watchdog();                              // Restart watchdog
-    sei();                                       // Start interrupts
-  }
-  else counterSleep ++;                          // Countdown to sleep mode
-  ADCSRA = adcsra;                               // Restore ADCSRA register and start ADC
-}
-
-void set_watchdog() {                            // Set watchdog to 128ms
-  MCUSR &= ~(1 << WDRF);                         // No reset
-  WDTCR |= (1 << WDCE) | (1 << WDE);             // Watchdog change enable              
-  WDTCR = (1 << WDIE) | (1 << WDP1) | (1 << WDP0); // Set interrupr mode and prescaler to 128ms
-}
-
-uint16_t measure_vcc(void) {                     // Thank you, Tim!
-  PRR &= ~(1 << PRADC);                          // ADC power on
-  ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1) | (1 << ADPS0); // Enable ADC, set prescaler to 128
-  ADMUX = (1 << REFS2) | 0x0c;                   // VCC as reference, bandgap reference as ADC input  
-  _delay_ms(1);                                  // Settle
-  ADCSRA |= (1 << ADSC);                         // Start conversion
-  while (!(ADCSRA & (1 << ADIF)));               // ~100 us
-  ADCSRA |= (1 << ADIF);                         // Clear ADIF
-  return ADC;
-}
-
-ISR(WDT_vect) {}                                 // Watchdog interrupt routine. Unused but mandatory
-ISR(PCINT0_vect) {}                              // Pin interrupt routine. Unused but mandatory too
+ISR(WDT_vect) { wdt_flag = true; }               // Watchdog tick
+ISR(PCINT0_vect) { button_flag = true; }         // Button
