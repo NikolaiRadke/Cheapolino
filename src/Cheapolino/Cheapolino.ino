@@ -1,29 +1,14 @@
-/*  Cheapolino V1.0 13.12.2026 - Nikolai Radke
+/*  Cheapolino V1.0 15.12.2026 - Nikolai Radke
+    https://www.monstermaker.de
+
     Sketch for budget Nokolino with JQ8400 module
-    For ATtiny45/85 - set to 8 MHz | B.O.D disabled | No bootloader.
-    Remember to flash the "bootloader" (fuses) first!
-    Works with ATTinyCore, but uses no core functions at all: own software serial,
-    own sleep and interrupt handling. Can also be built with plain avr-gcc.
+    For ATtiny45/85 - set to 8 MHz | B.O.D. 2.7V | No bootloader | No millis().
+    Remember to burn the "bootloader" (IDE is setting fuses) first!
+  
+    Flash usage: 2.540 (IDE 2.3.11 | ATTinyCore 1.5.2 | Linux X86_64 | ATtiny85)
+    Power:       80mA (playing) | 10mA (aktive, 20 sec.) | 5uA (waiting, 2h) | 100nF (sleeping)
 
-    Changes to the prototype firmware (09.07.2024):
-    * Button wakes the ATtiny by pin change interrupt at any time, no polling.
-    * Watchdog wakes only every 8 seconds instead of every 128ms.
-    * JQ8400 is only powered while talking (plus a short keep alive time after tickling).
-    * No reset/stop command at power up, equalizer "normal" instead of "rock".
-    * Optional soft start of the MOSFET against crackling.
-    * 100ms pause after every command, the JQ8400 mixes up fast commands.
-    * All JQ8400 lines are high impedance while the module is switched off.
-    * Button files are 1-40 (the prototype could play the non-existing file 0).
-    * Random generator mixes in the exact duration of each button press
-      (Timer 0 at 8MHz) and continues over restarts via EEPROM.
-    * File counting fixed (high byte * 256), music box with more than 255 files.
-    * A stuck button can't drain the battery.
-    * Tickling makes him angry: the next insults come sooner.
-    * Volume 0 before switching off the JQ8400.
-    * Too much tickling in a row: "Leave me alone!" (file 165).
-    * After switching on, the JQ8400 is asked until it answers, the boot time varies.
-    * PLAY is sent again if the JQ8400 doesn't start playing within 1s.
-
+    Wiring:
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
     3: A2  | PB4  Busy   - 2 JQ8400
@@ -42,7 +27,6 @@
 #include <avr/interrupt.h>
 #include <avr/sleep.h>
 #include <avr/wdt.h>
-#include <avr/eeprom.h>
 #include <util/delay.h>
 
 //-------------------------------------------------------------------------------------------------
@@ -79,7 +63,8 @@
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
 #define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
-#define BOOT_POLLS       40                      // Ask the JQ8400 up to 40 times (~8s) if it is ready
+#define BOOT_TIME        800                     // ms the JQ8400 needs to boot before the first command
+#define BOOT_POLLS       40                      // Power up: ask up to 40 times (~8s) for the file count
 #define PLAY_TRIES       3                       // Send PLAY again if the JQ8400 didn't start
 #define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
 #define BUSY_LEVEL       250                     // ADC threshold of the busy line (measured: ~500-590 while playing)
@@ -105,6 +90,7 @@
 
 // Watchdog modes
 #define WDT_OFF          0xFF
+#define WDT_SEED         0                                      // 16ms
 #define WDT_SHORT        ((1 << WDP1) | (1 << WDP0))            // 128ms
 #define WDT_LONG         ((1 << WDP3) | (1 << WDP0))            // 8s
 
@@ -151,13 +137,32 @@ static void set_watchdog(uint8_t mode) {         // Watchdog in interrupt mode, 
   sei();
 }
 
+static void seed(void) {                         // New seed at every start: the watchdog runs on its own
+  PRR &= ~(1 << PRTIM0);                         // 128kHz RC oscillator, it jitters against the system
+  TCCR0A = 0;                                    // clock. Timer 0 at 8MHz catches the jitter in its
+  TCCR0B = (1 << CS00);                          // lowest bits, 32 rounds of 16ms = 0.5s.
+  for (uint8_t i = 0; i < 32; i++) {
+    wdt_flag = false;
+    set_watchdog(WDT_SEED);
+    while (!wdt_flag);
+    rng = (rng << 3) ^ (rng >> 29) ^ TCNT0;      // Rotate and mix in the timer value
+  }
+  set_watchdog(WDT_OFF);
+  wdt_flag = false;
+  TCCR0B = 0;                                    // Timer 0 off again
+  PRR |= (1 << PRTIM0);
+  if (rng == 0) rng = 1;                         // Xorshift must never be 0
+  rnd();
+}
+
 static void sleep_now(uint8_t mode) {            // Power down until watchdog or button
   set_watchdog(mode);
   set_sleep_mode(SLEEP_MODE_PWR_DOWN);
   cli();
   if (!button_flag && !wdt_flag) {               // Don't miss an interrupt
     sleep_enable();
-    sei();
+    sleep_bod_disable();                         // No B.O.D. current while sleeping
+    sei();                                       // SLEEP must follow within 3 cycles
     sleep_cpu();
     sleep_disable();
   }
@@ -212,6 +217,7 @@ static void tx_byte(uint8_t b) {
   SREG = sreg;
 }
 
+#ifdef MUSIC_BOX
 static int16_t rx_byte(void) {                   // Receive one byte, -1 after 100ms timeout
   uint16_t timeout = 10000;
   while (PINB & (1 << PIN_RX)) {                 // Wait for start bit
@@ -230,6 +236,7 @@ static int16_t rx_byte(void) {                   // Receive one byte, -1 after 1
   SREG = sreg;
   return b;
 }
+#endif
 
 static void jq_send(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send command with checksum
   uint8_t sum = 0xAA + cmd + len;
@@ -246,6 +253,7 @@ static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send a
   _delay_ms(CMD_GAP);                            // Give the JQ8400 time to digest
 }
 
+#ifdef MUSIC_BOX
 static uint16_t jq_count(void) {                 // Ask the JQ8400 for the number of files, 0 = no answer
   uint8_t answer[6];
   DIDR0 &= ~(1 << AIN1D);                        // Digital input on RX
@@ -260,6 +268,7 @@ static uint16_t jq_count(void) {                 // Ask the JQ8400 for the numbe
   if ((answer[0] != 0xAA) || (answer[1] != CMD_COUNT)) return 0;
   return ((uint16_t)answer[3] << 8) | answer[4];
 }
+#endif
 
 //-------------------------------------------------------------------------------------------------
 // JQ8400 power
@@ -278,12 +287,7 @@ static void jq_on(void) {
   #endif
   PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
   module_on = true;
-  _delay_ms(800);                                // JQ8400 needs time to boot ...
-  for (uint8_t i = 0; i < BOOT_POLLS; i++) {     // ... sometimes much longer: wait until it answers
-    uint16_t n = jq_count();
-    if (n > 0) { files = n; break; }
-    _delay_ms(CMD_GAP);
-  }
+  _delay_ms(BOOT_TIME);                          // JQ8400 needs time to boot
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
   jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
 }
@@ -424,7 +428,6 @@ static void button(void) {
       play(FILE_SLEEP, false);
       jq_off();
       asleep = true;
-      eeprom_update_dword((uint32_t*)0, rng);    // Save random state for the next start
     }
     else {                                       // Tickled: laugh
       tickled = module_on ? tickled + 1 : 1;     // In a row = before the keep alive time ran out
@@ -469,18 +472,20 @@ int main(void) {
   GIMSK |= (1 << PCIE);
   PCMSK  = (1 << PCINT2);
 
-  // Random generator continues where it stopped last time
-  rng = eeprom_read_dword((uint32_t*)0);
-  if ((rng == 0) || (rng == 0xFFFFFFFF)) rng = 0x2545F491; // Empty EEPROM
   sei();
 
   // Start
   battery();                                     // First battery check without load
   jq_on();
-  eeprom_write_dword((uint32_t*)0, rng);         // One write per battery change
+  seed();                                        // New random seed while the JQ8400 is still busy
   #ifdef MUSIC_BOX
-    // files: answered by the JQ8400 in jq_on()
+    files = 0;                                   // The answer can take a few seconds,
+    for (uint8_t i = 0; (i < BOOT_POLLS) && (files == 0); i++) { // only here at power up
+      files = jq_count();
+      if (files == 0) _delay_ms(CMD_GAP);
+    }
     music_box = (files > 0) && (files != FILES_TOTAL);
+    if (files == 0) files = FILES_TOTAL;         // No answer at all: normal Cheapolino
   #endif
   #ifdef STARTUP_BEEP
     if (!music_box) play(FILE_BEEP, false);      // Stays on for KEEP_ON, first tickle comes soon
@@ -509,7 +514,6 @@ int main(void) {
           play(FILE_SLEEP, false);               // "Let me sleep"
           jq_off();
           asleep = true;
-          eeprom_update_dword((uint32_t*)0, rng); // Save random state for the next start
         }
       }
     }
