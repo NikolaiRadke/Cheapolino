@@ -484,3 +484,45 @@ int main(void) {
       files = jq_count();
       if (files == 0) _delay_ms(CMD_GAP);
     }
+    music_box = (files > 0) && (files != FILES_TOTAL);
+    if (files == 0) files = FILES_TOTAL;         // No answer at all: normal Cheapolino
+  #endif
+  #ifdef STARTUP_BEEP
+    if (!music_box) play(FILE_BEEP, false);      // Stays on for KEEP_ON, first tickle comes soon
+  #endif
+  tired_ticks = TICKS(TIRED * 60UL);
+  new_talk_time();
+  asleep = music_box;                            // Music box only wakes by button
+
+  // Main loop
+  while (1) {
+    if (button_flag || BUTTON_PRESSED) {         // Tickled
+      button_flag = false;
+      if (BUTTON_PRESSED && !empty) button();
+    }
+
+    if (wdt_flag) {                              // Every 8 seconds
+      wdt_flag = false;
+      if (module_on && (keep_ticks == 0 || --keep_ticks == 0)) jq_off();
+      if (!asleep && !music_box && !empty) {
+        if (--talk_ticks == 0) {                 // Time event: insult someone
+          play(pick(TALK_FIRST, TALK_LAST), true);
+          jq_off();                              // No keep alive after talking, saves 60% power
+          new_talk_time();
+        }
+        if (--tired_ticks == 0) {                // Nobody tickled for a long time
+          play(FILE_SLEEP, false);               // "Let me sleep"
+          jq_off();
+          asleep = true;
+        }
+      }
+    }
+
+    if (empty || (music_box && !module_on)) asleep = true;
+    // Deep sleep without watchdog if nothing is to do, else wake every 8 seconds
+    sleep_now((asleep && !module_on) ? WDT_OFF : WDT_LONG);
+  }
+}
+
+ISR(WDT_vect) { wdt_flag = true; }               // Watchdog tick
+ISR(PCINT0_vect) { button_flag = true; }         // Button
