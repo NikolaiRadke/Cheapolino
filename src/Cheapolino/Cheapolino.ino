@@ -1,4 +1,4 @@
-/*  Cheapolino V1.0 13.12.2026 - Nikolai Radke
+/*  Cheapolino V1.0 15.12.2026 - Nikolai Radke
     Sketch for budget Nokolino with JQ8400 module
     For ATtiny45/85 - set to 8 MHz | B.O.D disabled | No bootloader.
     Remember to flash the "bootloader" (fuses) first!
@@ -21,8 +21,9 @@
     * Tickling makes him angry: the next insults come sooner.
     * Volume 0 before switching off the JQ8400.
     * Too much tickling in a row: "Leave me alone!" (file 165).
-    * After switching on, the JQ8400 is asked until it answers, the boot time varies.
     * PLAY is sent again if the JQ8400 doesn't start playing within 1s.
+    * The file count is only asked once at power up (music box), the JQ8400 answers it
+      much later than it is ready to play.
 
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
@@ -79,7 +80,8 @@
 #define BANDGAP          1100                    // Internal reference in mV, calibrate if needed
 #define VCC_WARN         3400                    // Battery warning below this voltage in mV
 #define VCC_EMPTY        3200                    // JQ8400 stops working, stay quiet (3x in a row)
-#define BOOT_POLLS       40                      // Ask the JQ8400 up to 40 times (~8s) if it is ready
+#define BOOT_TIME        800                     // ms the JQ8400 needs to boot before the first command
+#define BOOT_POLLS       40                      // Power up: ask up to 40 times (~8s) for the file count
 #define PLAY_TRIES       3                       // Send PLAY again if the JQ8400 didn't start
 #define CMD_GAP          100                     // ms pause after each command, JQ8400 ALWAYS needs time
 #define BUSY_LEVEL       250                     // ADC threshold of the busy line (measured: ~500-590 while playing)
@@ -212,6 +214,7 @@ static void tx_byte(uint8_t b) {
   SREG = sreg;
 }
 
+#ifdef MUSIC_BOX
 static int16_t rx_byte(void) {                   // Receive one byte, -1 after 100ms timeout
   uint16_t timeout = 10000;
   while (PINB & (1 << PIN_RX)) {                 // Wait for start bit
@@ -230,6 +233,7 @@ static int16_t rx_byte(void) {                   // Receive one byte, -1 after 1
   SREG = sreg;
   return b;
 }
+#endif
 
 static void jq_send(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send command with checksum
   uint8_t sum = 0xAA + cmd + len;
@@ -246,6 +250,7 @@ static void jq_cmd(uint8_t cmd, uint8_t len, uint8_t d1, uint8_t d2) { // Send a
   _delay_ms(CMD_GAP);                            // Give the JQ8400 time to digest
 }
 
+#ifdef MUSIC_BOX
 static uint16_t jq_count(void) {                 // Ask the JQ8400 for the number of files, 0 = no answer
   uint8_t answer[6];
   DIDR0 &= ~(1 << AIN1D);                        // Digital input on RX
@@ -260,6 +265,7 @@ static uint16_t jq_count(void) {                 // Ask the JQ8400 for the numbe
   if ((answer[0] != 0xAA) || (answer[1] != CMD_COUNT)) return 0;
   return ((uint16_t)answer[3] << 8) | answer[4];
 }
+#endif
 
 //-------------------------------------------------------------------------------------------------
 // JQ8400 power
@@ -278,12 +284,7 @@ static void jq_on(void) {
   #endif
   PORTB |= (1 << PIN_POWER);                     // MOSFET fully on
   module_on = true;
-  _delay_ms(800);                                // JQ8400 needs time to boot ...
-  for (uint8_t i = 0; i < BOOT_POLLS; i++) {     // ... sometimes much longer: wait until it answers
-    uint16_t n = jq_count();
-    if (n > 0) { files = n; break; }
-    _delay_ms(CMD_GAP);
-  }
+  _delay_ms(BOOT_TIME);                          // JQ8400 needs time to boot
   jq_cmd(CMD_EQ, 1, EQUALIZER, 0);
   jq_cmd(CMD_VOLUME, 1, VOLUME, 0);
 }
@@ -479,8 +480,13 @@ int main(void) {
   jq_on();
   eeprom_write_dword((uint32_t*)0, rng);         // One write per battery change
   #ifdef MUSIC_BOX
-    // files: answered by the JQ8400 in jq_on()
+    files = 0;                                   // The answer can take a few seconds,
+    for (uint8_t i = 0; (i < BOOT_POLLS) && (files == 0); i++) { // only here at power up
+      files = jq_count();
+      if (files == 0) _delay_ms(CMD_GAP);
+    }
     music_box = (files > 0) && (files != FILES_TOTAL);
+    if (files == 0) files = FILES_TOTAL;         // No answer at all: normal Cheapolino
   #endif
   #ifdef STARTUP_BEEP
     if (!music_box) play(FILE_BEEP, false);      // Stays on for KEEP_ON, first tickle comes soon
