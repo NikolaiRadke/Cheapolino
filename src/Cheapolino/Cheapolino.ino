@@ -493,11 +493,11 @@ int main(void) {
   PCMSK  = (1 << PCINT2);
 
   sei();
-  seed();                                        // Random generator: new seed at every start
 
   // Start
   battery();                                     // First battery check without load
   jq_on();
+  seed();                                        // New random seed while the JQ8400 is still busy
   #ifdef MUSIC_BOX
     files = 0;                                   // The answer can take a few seconds,
     for (uint8_t i = 0; (i < BOOT_POLLS) && (files == 0); i++) { // only here at power up
