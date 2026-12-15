@@ -1,34 +1,14 @@
 /*  Cheapolino V1.0 15.12.2026 - Nikolai Radke
+    https://www.monstermaker.de
+
     Sketch for budget Nokolino with JQ8400 module
-    For ATtiny45/85 - set to 8 MHz | B.O.D. 2.7V | No bootloader.
-    Remember to flash the "bootloader" (fuses) first!
-    B.O.D. is needed: C1 keeps the ATtiny alive for minutes after removing the batteries,
-    without B.O.D. there is no clean reset when they are put back in. The B.O.D. is only
-    active while awake, it is switched off in every sleep (ATtiny85 revision C and newer).
-    Works with ATTinyCore, but uses no core functions at all: own software serial,
-    own sleep and interrupt handling. Can also be built with plain avr-gcc.
+    For ATtiny45/85 - set to 8 MHz | B.O.D. 2.7V | No bootloader | No millis().
+    Remember to burn the "bootloader" (IDE is setting fuses) first!
+  
+    Flash usage: 2.540 (IDE 2.3.11 | ATTinyCore 1.5.2 | Linux X86_64 | ATtiny85)
+    Power:       80mA (playing) | 10mA (active, 20 sec.) | 5uA (waiting, 2h) | 100nA (sleeping)
 
-    Changes to the prototype firmware (09.07.2024):
-    * Button wakes the ATtiny by pin change interrupt at any time, no polling.
-    * Watchdog wakes only every 8 seconds instead of every 128ms.
-    * JQ8400 is only powered while talking (plus a short keep alive time after tickling).
-    * No reset/stop command at power up, equalizer "normal" instead of "rock".
-    * Optional soft start of the MOSFET against crackling.
-    * 100ms pause after every command, the JQ8400 mixes up fast commands.
-    * All JQ8400 lines are high impedance while the module is switched off.
-    * Button files are 1-40 (the prototype could play the non-existing file 0).
-    * Random generator mixes in the exact duration of each button press (Timer 0 at 8MHz,
-      idea from Schimpfolino). New seed at every start from the jitter of the watchdog
-      oscillator against the system clock, no EEPROM needed.
-    * File counting fixed (high byte * 256), music box with more than 255 files.
-    * A stuck button can't drain the battery.
-    * Tickling makes him angry: the next insults come sooner.
-    * Volume 0 before switching off the JQ8400.
-    * Too much tickling in a row: "Leave me alone!" (file 165).
-    * PLAY is sent again if the JQ8400 doesn't start playing within 1s.
-    * The file count is only asked once at power up (music box), the JQ8400 answers it
-      much later than it is ready to play.
-
+    Wiring:
     1: RST | PB5  Free
     2: D3  | PB3  Power  - MOSFET Gate
     3: A2  | PB4  Busy   - 2 JQ8400
