@@ -4,6 +4,7 @@ The easy-to-build budget version of Nokolino with advanced power saving by using
 > [!NOTE]
 > Cheapolino is finished and coming soon. 
 
+* **15.12.2026** Firmware **V1.0** is finished!  
 * **14.12.2026** First release is coming soon!  
 * **14.12.2026** PCB revised: ground plane, wider supply traces, RX resistor removed, C1 now 220µF.  
 * **14.12.2026** Back to work and big progress: Cheapolino sounds nice and swears for weeks!  
@@ -16,4 +17,4 @@ The easy-to-build budget version of Nokolino with advanced power saving by using
 
 ## Todo
 
-* Repository polish and release! Hooray!
+* Repository polish
