@@ -1,7 +1,9 @@
 /*  Cheapolino V1.0 15.12.2026 - Nikolai Radke
     Sketch for budget Nokolino with JQ8400 module
-    For ATtiny45/85 - set to 8 MHz | B.O.D disabled | No bootloader.
+    For ATtiny45/85 - set to 8 MHz | B.O.D. 2.7V | No bootloader.
     Remember to flash the "bootloader" (fuses) first!
+    B.O.D. is needed: C1 keeps the ATtiny alive for minutes after removing the batteries,
+    without B.O.D. there is no clean reset when they are put back in.
     Works with ATTinyCore, but uses no core functions at all: own software serial,
     own sleep and interrupt handling. Can also be built with plain avr-gcc.
 
