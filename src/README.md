@@ -14,3 +14,5 @@ The JQ8400 mixes up commands that come too fast, so every command is followed by
 **Set B.O.D. to 2.7V** ("Burn bootloader" writes the fuses). C1 keeps the ATtiny
 powered for minutes after the batteries are removed. Without the brown-out detector
 it gets no clean reset when they are put back in and may not start at all.
+The firmware switches the B.O.D. off in every sleep, so it costs no current while
+sleeping (ATtiny85 revision C, ATtiny45 revision D and newer).

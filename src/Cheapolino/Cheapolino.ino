@@ -3,7 +3,8 @@
     For ATtiny45/85 - set to 8 MHz | B.O.D. 2.7V | No bootloader.
     Remember to flash the "bootloader" (fuses) first!
     B.O.D. is needed: C1 keeps the ATtiny alive for minutes after removing the batteries,
-    without B.O.D. there is no clean reset when they are put back in.
+    without B.O.D. there is no clean reset when they are put back in. The B.O.D. is only
+    active while awake, it is switched off in every sleep (ATtiny85 revision C and newer).
     Works with ATTinyCore, but uses no core functions at all: own software serial,
     own sleep and interrupt handling. Can also be built with plain avr-gcc.
 
@@ -161,7 +162,8 @@ static void sleep_now(uint8_t mode) {            // Power down until watchdog or
   cli();
   if (!button_flag && !wdt_flag) {               // Don't miss an interrupt
     sleep_enable();
-    sei();
+    sleep_bod_disable();                         // No B.O.D. current while sleeping
+    sei();                                       // SLEEP must follow within 3 cycles
     sleep_cpu();
     sleep_disable();
   }
