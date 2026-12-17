@@ -4,6 +4,7 @@ The easy-to-build budget version of Nokolino with advanced power saving by using
 > [!NOTE]
 > Cheapolino is finished and coming soon. 
 
+* **17.12.2026** Firmware update: C1 now between VCC and GND, no soft start needed anymore, volume 20.  
 * **16.12.2026** PCB revised: 100Ω gate resistor R1 for softer MOSFET switching.  
 * **15.12.2026** Firmware **V1.0** is finished!  
 * **14.12.2026** First release is coming soon!  

@@ -1,11 +1,11 @@
-/*  Cheapolino V1.0 15.12.2026 - Nikolai Radke
+/*  Cheapolino V1.0 17.12.2026 - Nikolai Radke
     https://www.monstermaker.de
 
     Sketch for budget Nokolino with JQ8400 module
     For ATtiny45/85 - set to 8 MHz | B.O.D. 2.7V | No bootloader | No millis().
     Remember to burn the "bootloader" (IDE is setting fuses) first!
   
-    Flash usage: 2.540 (IDE 2.3.11 | ATTinyCore 1.5.2 | Linux X86_64 | ATtiny85)
+    Flash usage: 2.496 (IDE 2.3.11 | ATTinyCore 1.5.2 | Linux X86_64 | ATtiny85)
     Power:       80mA (playing) | 10mA (active, 20 sec.) | 5uA (waiting, 2h) | 100nA (sleeping)
 
     Wiring:
@@ -31,7 +31,7 @@
 
 //-------------------------------------------------------------------------------------------------
 // User configuration
-#define VOLUME           25                      // Volume 0-30
+#define VOLUME           20                      // Volume 0-30
 #define EQUALIZER        0                       // 0 normal | 1 pop | 2 rock | 3 jazz | 4 classic
 #define TALK_MIN         5                       // Talk at random after 5 ...
 #define TALK_MAX         15                      // ... to 15 minutes, 10 minutes on average
@@ -47,7 +47,7 @@
 #define STARTUP_BEEP                             // Say "beep" when turned on
 #define BATTERY_WARNING                          // Beep before talking when battery is low
 #define MUSIC_BOX                                // Count files, music box mode if not 165
-#define SOFT_START                               // Switch the MOSFET on slowly - use with C1 (220-470µF)
+//#define SOFT_START                             // Switch the MOSFET on slowly - only needed if C1 sits across the module
 
 //-------------------------------------------------------------------------------------------------
 // Internal configuration
